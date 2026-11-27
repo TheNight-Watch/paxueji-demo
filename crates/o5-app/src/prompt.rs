@@ -82,7 +82,7 @@ fn tool_hints() -> Vec<(&'static str, &'static str)> {
         ),
         (
             "save_to_collection",
-            "小朋友说“拍照”“拍下来”“帮我保存”“收起来”“收进图鉴”时调用一次 save_to_collection；这样东西还没介绍过就顺便填 thing 和 facts；收好后用一句短话告诉他“收进你的图鉴啦”。",
+            "小朋友说“拍照”“帮我拍照”“拍下来”“拍一张”“帮我保存”“存起来”“收起来”“收进图鉴”时调用一次 save_to_collection；这样东西还没介绍过就顺便填 thing 和 facts；收好后用一句短话告诉他“收进你的图鉴啦”。",
         ),
         (
             "web_search",
@@ -158,7 +158,7 @@ fn tool_save_to_collection() -> Value {
         "type": "function",
         "function": {
             "name": "save_to_collection",
-            "description": "把镜头现在对着的东西收进小朋友的图鉴：保存当前照片和知识卡片。小朋友说“拍照”“拍下来”“帮我保存”“收起来”时调用。刚讲过这样东西时 thing 和 facts 可省略，会沿用屏幕上的卡片。",
+            "description": "把镜头现在对着的东西收进小朋友的图鉴：保存当前照片和知识卡片。小朋友说“拍照”“帮我拍照”“拍下来”“帮我保存”“存起来”“收起来”时调用。刚讲过这样东西时 thing 和 facts 可省略，会沿用屏幕上的卡片。",
             "parameters": {
                 "type": "object",
                 "properties": {

@@ -23,8 +23,12 @@ const PENDING_CARD_TTL: Duration = Duration::from_secs(30);
 const SPEECH_COLLECT_WAIT: Duration = Duration::from_secs(3);
 /// 这段时间内已经收藏过，就当老师说的是那一次（按键后的「收进图鉴啦」等）。
 const SPEECH_COLLECT_WINDOW: Duration = Duration::from_secs(10);
-/// 老师说这些话时视为「要收藏 / 已收藏」。不收「保存」：讲知识时太常见（冰箱保存食物）。
-const COLLECT_WORDS: [&str; 6] = ["收起来", "收进", "收好", "收藏", "存进", "图鉴"];
+/// 老师说这些话时视为「要收藏 / 已收藏」（孩子说「收起来」「拍照」「保存」时老师的应答）。
+/// 不收单独的「保存」：讲知识时太常见（冰箱保存食物），只收「帮你保存」「保存好」这类动作说法。
+const COLLECT_WORDS: [&str; 15] = [
+    "收起来", "收进", "收好", "收藏", "存进", "存起来", "存好", "图鉴",
+    "拍照", "拍下", "拍好", "拍一张", "帮你保存", "保存好", "保存下来",
+];
 
 /// 快门事件（v5 作为独立事件原样送入）。真机上只说「这是什么」时模型只描述画面，
 /// 所以把讲解步骤直接写进事件，逼它讲知识点、以小问题收尾。
@@ -752,6 +756,10 @@ mod tests {
         assert!(mentions_collect("收进你的图鉴啦，这是你的第一个宝贝！"));
         assert!(!mentions_collect("这是一顶报童帽，帽顶是圆圆的。"));
         assert!(!mentions_collect("冰箱能把食物保存得更久。"));
+        assert!(mentions_collect("好的，帮你拍下来啦！"));
+        assert!(mentions_collect("咔嚓，拍好啦！"));
+        assert!(mentions_collect("好嘞，帮你保存好了。"));
+        assert!(mentions_collect("没问题，我帮你拍照。"));
     }
 
     #[test]
