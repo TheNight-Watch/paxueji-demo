@@ -160,6 +160,8 @@ pub struct UiView {
     pub volume: u8,
     /// 拍学机：快门定格的画面（Some 时代替实时预览铺满屏幕）。
     pub frozen: Option<Arc<Image>>,
+    /// 拍学机：定格时刻（快门闪白、「在看」占位卡计时用）。
+    pub frozen_at: Option<Instant>,
     /// 拍学机：模型通过 show_card 推上屏的知识卡片。
     pub card: Option<KnowledgeCard>,
     /// 拍学机：联网查询状态芯片（文案 + 截止时刻；None 不显示）。
@@ -196,6 +198,7 @@ struct UiStateInner {
     device_label: String,
     volume: u8,
     frozen: Option<Arc<Image>>,
+    frozen_at: Option<Instant>,
     card: Option<KnowledgeCard>,
     tool_chip: Option<(String, Instant)>,
 }
@@ -223,6 +226,7 @@ impl Default for UiStateInner {
             device_label: String::new(),
             volume: 80,
             frozen: None,
+            frozen_at: None,
             card: None,
             tool_chip: None,
         }
@@ -392,6 +396,7 @@ impl SharedUiState {
     /// 拍学机：定格 / 解除定格（解除时一并收起卡片）。
     pub fn set_frozen(&self, img: Option<Arc<Image>>) {
         let mut st = lock_write(&self.inner);
+        st.frozen_at = img.as_ref().map(|_| Instant::now());
         st.frozen = img;
         st.card = None;
     }
@@ -439,6 +444,7 @@ impl SharedUiState {
             device_label: st.device_label.clone(),
             volume: st.volume,
             frozen: st.frozen.clone(),
+            frozen_at: st.frozen_at,
             card: st.card.clone(),
             tool_chip: st.tool_chip.clone(),
         }

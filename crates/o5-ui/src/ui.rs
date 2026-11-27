@@ -212,13 +212,8 @@ impl Ui {
                 Some(TouchTarget::MenuBar)
             } else if in_zone(x, y, MENU_PLUS) {
                 Some(TouchTarget::MenuPlus)
-            } else if in_zone(x, y, MENU_OMNICAM) {
-                Some(TouchTarget::MenuOmnicam)
-            } else if in_zone(x, y, MENU_PERF) {
-                Some(TouchTarget::MenuPerf)
-            } else if in_zone(x, y, MENU_ASR) {
-                Some(TouchTarget::MenuAsr)
             } else {
+                // 展示版设置页只留音量：摄像头 / 性能面板 / ASR 调试开关不再画也不再响应
                 None
             };
             if self.inter.press_target == Some(TouchTarget::MenuBar) {
@@ -613,30 +608,19 @@ mod tests {
     }
 
     #[test]
-    fn menu_omnicam_and_perf_toggle_state() {
+    fn menu_debug_toggles_removed() {
+        // 展示版设置页只留音量：原摄像头 / 性能面板 / 公网 / ASR 开关的位置点了都不响应
         let mut ui = mk_ui();
         ui.interaction_mut().menu_open = true;
         let st = SharedUiState::new();
-        // omnicam：UI 直接翻转 camera_on
-        press(&mut ui, 320, 267); // MENU_OMNICAM = (20, 236, 600, 58)
-        assert_eq!(ui.interaction().press_target, Some(TouchTarget::MenuOmnicam));
-        let ev = release(&mut ui, 320, 267, &st);
-        assert!(ev.is_empty());
-        assert!(!st.snapshot().camera_on);
-        // perf：状态翻转 + PanelToggle 通知
-        press(&mut ui, 320, 337); // MENU_PERF = (20, 302, 600, 58)
-        let ev = release(&mut ui, 320, 337, &st);
-        assert_eq!(ev, vec![UiEvent::PanelToggle]);
-        assert!(st.snapshot().perf_panel);
-        // 拍学机去掉了公网调用开关：原位置点了不响应（误触会断会话）
-        press(&mut ui, 320, 397);
-        assert_eq!(ui.interaction().press_target, None);
-        // asr：UI 只发事件（状态由 app 翻转；关=完全不建连接）
-        press(&mut ui, 320, 456); // MENU_ASR = (20, 434, 600, 44)
-        assert_eq!(ui.interaction().press_target, Some(TouchTarget::MenuAsr));
-        let ev = release(&mut ui, 320, 456, &st);
-        assert_eq!(ev, vec![UiEvent::AsrToggle]);
-        assert!(st.snapshot().asr_on, "app 未处理前状态不变");
+        for y in [267, 337, 397, 456] {
+            press(&mut ui, 320, y);
+            assert_eq!(ui.interaction().press_target, None, "y={y}");
+            let ev = release(&mut ui, 320, y, &st);
+            assert!(ev.is_empty());
+        }
+        let v = st.snapshot();
+        assert!(v.camera_on && !v.perf_panel && v.asr_on);
     }
 
     #[test]
@@ -702,11 +686,11 @@ mod tests {
             let i = (y * w as usize + x) * 3;
             Color(rgb[i], rgb[i + 1], rgb[i + 2])
         };
-        // 顶栏压暗底：bg(24,24,28)×panel(34,36,44) alpha110 → (30,31,37)
-        assert_eq!(px(300, 30), Color(30, 31, 37));
-        // 按钮区色块：更多=MUTED、快门=橙（避开文本区采样）
-        assert_eq!(px(18, 380), COLOR_MUTED);
-        assert_eq!(px(214, 380), PAXUEJI_ORANGE);
+        // 顶栏：bg 上叠暖深棕（不透明度 190）
+        let m = |b: u8, f: u8| ((b as u32 * 65 + f as u32 * 190 + 127) / 255) as u8;
+        assert_eq!(px(300, 30), Color(m(COLOR_BG.0, PX_WARM_DARK.0), m(COLOR_BG.1, PX_WARM_DARK.1), m(COLOR_BG.2, PX_WARM_DARK.2)));
+        // 快门：橙色胶囊（避开文字和图标采样）
+        assert_eq!(px(320, 386), PAXUEJI_ORANGE);
         // 正文区纯 bg
         assert_eq!(px(320, 200), COLOR_BG);
         let _ = std::fs::remove_dir_all(&dir);

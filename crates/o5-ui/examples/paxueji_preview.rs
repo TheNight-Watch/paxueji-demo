@@ -1,10 +1,10 @@
-//! 拍学机界面离线预览：用真字体把几种界面状态渲染成 640x480 原始 RGB，供 PC 上肉眼检查布局。
+//! 拍学机界面离线预览：用真字体把各个界面状态渲染成 640x480 原始 RGB，供 PC 上肉眼检查布局。
 //!
 //! cargo run -p o5-ui --example paxueji_preview -- <字体.otf> <背景.rgb|-> <输出目录>
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use o5_perf::{PerfSnapshot, Timing};
 use o5_ui::{
@@ -27,14 +27,23 @@ fn main() {
     st.set_mode("omni");
     st.set_cam_preview(bg.as_deref().cloned());
 
-    let mut shoot = |name: &str, st: &SharedUiState| {
-        r.draw_frame(&st.snapshot(), &Interaction::default(), Instant::now(), &snap, &perf);
+    let mut shoot = |name: &str, st: &SharedUiState, inter: &Interaction| {
+        r.draw_frame(&st.snapshot(), inter, Instant::now(), &snap, &perf);
         std::fs::write(format!("{out}/{name}.rgb"), &r.canvas.data).unwrap();
     };
+    let main = Interaction::default();
 
-    shoot("1-取景", &st);
+    shoot("1-取景", &st, &main);
 
     st.set_frozen(bg.clone());
+    std::thread::sleep(Duration::from_millis(60));
+    shoot("2-快门闪白", &st, &main);
+
+    std::thread::sleep(Duration::from_millis(500));
+    st.set_think_active(true);
+    shoot("3-老师在看", &st, &main);
+
+    st.set_think_active(false);
     st.add_user("这是什么呀？", true);
     st.add_model("这是一片银杏叶！你看，它像不像一把小扇子？银杏树是地球上非常古老的树，恐龙时代就有它啦。");
     st.set_card(Some(KnowledgeCard {
@@ -42,12 +51,12 @@ fn main() {
         points: vec!["形状像小扇子".into(), "秋天会变成金黄色".into(), "恐龙时代就有了".into()],
         source: None,
     }));
-    shoot("2-定格讲解", &st);
+    shoot("4-定格讲解", &st, &main);
 
     st.close_model_line();
     st.add_user("银杏树能活多少年？", true);
     st.set_tool_chip("正在联网查…", 30.0);
-    shoot("3-联网查询", &st);
+    shoot("5-联网查询", &st, &main);
 
     st.set_tool_chip("查到了 · baike.com", 6.0);
     st.set_card(Some(KnowledgeCard {
@@ -56,5 +65,14 @@ fn main() {
         source: Some("baike.com".into()),
     }));
     st.add_model("我查到的是，银杏树能活一千多年呢！比你爷爷的爷爷的爷爷还要老。");
-    shoot("4-查到结果", &st);
+    shoot("6-查到结果", &st, &main);
+
+    st.set_muted(true);
+    st.set_session_state(SessionPhase::Failed);
+    st.add_sys("小松果老师走神了，点右上角「点我重连」再试一次");
+    shoot("7-静音与断线", &st, &main);
+
+    st.set_volume(60);
+    let menu = Interaction { menu_open: true, ..Default::default() };
+    shoot("8-设置页", &st, &menu);
 }

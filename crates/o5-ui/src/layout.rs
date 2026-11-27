@@ -84,6 +84,29 @@ pub const SUBTITLE_TOP: i32 = 282;
 pub const SUBTITLE_BOTTOM: i32 = BTN_TOP - 6;
 pub const SHUTTER_FONT: u16 = 34;
 
+/// 拍学机「温暖童趣」配色（OpenMaic 展示版）：橙色主色 + 奶油底 + 暖棕文字，
+/// 半透明面板用暖深棕，不再沿用上游 O5 的蓝灰调试配色。
+pub const PX_ORANGE_DEEP: Color = Color(214, 104, 24);
+pub const PX_CREAM: Color = Color(255, 248, 232);
+pub const PX_CREAM_DIM: Color = Color(242, 226, 198);
+pub const PX_BROWN: Color = Color(74, 52, 36);
+pub const PX_BROWN_SOFT: Color = Color(150, 120, 96);
+pub const PX_WARM_DARK: Color = Color(44, 30, 22);
+pub const PX_WHITE: Color = Color(255, 255, 255);
+pub const PX_GREEN: Color = Color(88, 186, 96);
+pub const PX_AMBER: Color = Color(245, 176, 48);
+pub const PX_RED: Color = Color(226, 86, 70);
+/// 字幕：老师（模型）/ 小朋友（转写）/ 系统提示。
+pub const PX_SUB_MODEL: Color = Color(255, 246, 230);
+pub const PX_SUB_USER: Color = Color(255, 204, 120);
+pub const PX_SUB_SYS: Color = Color(214, 200, 182);
+/// 圆角半径。
+pub const PX_R_BTN: i32 = 22;
+pub const PX_R_CARD: i32 = 16;
+/// 快门闪白时长 / 「在看」占位卡最长显示时长（秒）。
+pub const PX_FLASH_S: f32 = 0.28;
+pub const PX_LOOKING_MAX_S: f32 = 10.0;
+
 pub const COLOR_BG: Color = Color(24, 24, 28);
 pub const COLOR_PANEL: Color = Color(34, 36, 44);
 pub const COLOR_TEXT: Color = Color(235, 235, 240);
