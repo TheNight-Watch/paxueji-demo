@@ -19,6 +19,12 @@ use super::{album, App};
 const CARD_FRESH: Duration = Duration::from_secs(90);
 /// 收藏时还没卡片：这么久以内模型出的第一张卡片补给这条收藏。
 const PENDING_CARD_TTL: Duration = Duration::from_secs(30);
+/// 老师嘴上说了「收起来」：等这么久看工具调用来不来，不来就兜底收藏。
+const SPEECH_COLLECT_WAIT: Duration = Duration::from_secs(3);
+/// 这段时间内已经收藏过，就当老师说的是那一次（按键后的「收进图鉴啦」等）。
+const SPEECH_COLLECT_WINDOW: Duration = Duration::from_secs(10);
+/// 老师说这些话时视为「要收藏 / 已收藏」。不收「保存」：讲知识时太常见（冰箱保存食物）。
+const COLLECT_WORDS: [&str; 6] = ["收起来", "收进", "收好", "收藏", "存进", "图鉴"];
 
 /// 快门事件（v5 作为独立事件原样送入）。真机上只说「这是什么」时模型只描述画面，
 /// 所以把讲解步骤直接写进事件，逼它讲知识点、以小问题收尾。
@@ -66,6 +72,8 @@ pub(super) struct Paxueji {
     pub voice_at: Option<Instant>,
     /// 当前是否在上行实时画面（只用于切换时记日志）。
     pub live_uplink: bool,
+    /// 最近一次发起收藏（按键 / 工具 / 兜底）。
+    pub last_collect_at: Option<Instant>,
 }
 
 /// 一个 unit（16k 单声道 s16）里最响的 50ms 窗电平（dBFS）。
@@ -99,6 +107,13 @@ fn voice_db_threshold() -> f32 {
 pub(super) enum CollectFrom {
     Button,
     Tool,
+    /// 兜底：老师说了要收起来，但工具调用没来（模型没调 / 被服务端丢弃）。
+    Speech,
+}
+
+/// 老师这句话是不是在说收藏。
+pub(super) fn mentions_collect(text: &str) -> bool {
+    COLLECT_WORDS.iter().any(|w| text.contains(w))
 }
 
 impl App {
@@ -451,6 +466,7 @@ impl App {
 
     /// 编码、写盘放工作线程：工具调用来自会话读线程，不能占它。
     fn spawn_collect(&self, from: CollectFrom, hint: Option<KnowledgeCard>, call_id: Option<String>) {
+        self.paxueji.lock().unwrap().last_collect_at = Some(Instant::now());
         let weak = self.weak.clone();
         let spawned = std::thread::Builder::new().name("pax-collect".into()).spawn(move || {
             if let Some(app) = weak.upgrade() {
@@ -508,15 +524,49 @@ impl App {
             (CollectFrom::Tool, None) => format!("已收进图鉴（第 {n} 个），但还没有知识卡片：请马上调用 show_card 介绍它，再告诉小朋友收好了。"),
             (CollectFrom::Button, Some(c)) => format!("【收藏】小朋友按键把「{}」收进了图鉴，这是他收集的第 {n} 个。用一句短话为他高兴，不要再介绍一遍。", c.title),
             (CollectFrom::Button, None) => format!("【收藏】小朋友按键把镜头正中的东西收进了图鉴，这是他收集的第 {n} 个。先用一句话说出它是什么，同时调用 show_card，再告诉他“收进你的图鉴啦”。"),
+            // 老师已经口头答应过了：有卡片就不再让它开口，没卡片才请它补一张
+            (CollectFrom::Speech, Some(_)) => String::new(),
+            (CollectFrom::Speech, None) => format!("【收藏】镜头正中的东西已经收进图鉴了（第 {n} 个），但还没有知识卡片。用一句话说出它是什么，同时调用 show_card。"),
         };
         match from {
             CollectFrom::Tool => reply(&text),
-            CollectFrom::Button => {
+            _ if text.is_empty() => {}
+            CollectFrom::Button | CollectFrom::Speech => {
                 if let Some(s) = self.session.lock().unwrap().as_ref() {
                     s.send_standalone_event(&text);
                 }
             }
         }
+    }
+
+    /// 每段口播结束时调用：老师说了「帮你收起来」之类，但 3 秒内没有任何收藏发生，
+    /// 就直接收藏一次。模型调工具不可靠（真机上出现过被服务端当成 show_card 丢弃），
+    /// 而它嘴上答应了，孩子就会等着看到「已收进图鉴」。
+    pub(super) fn maybe_collect_from_speech(&self, text: &str) {
+        if !mentions_collect(text) {
+            return;
+        }
+        let said_at = Instant::now();
+        let recent = move |app: &App| {
+            app.paxueji
+                .lock()
+                .unwrap()
+                .last_collect_at
+                .is_some_and(|t| t + SPEECH_COLLECT_WINDOW > said_at)
+        };
+        if recent(self) {
+            return;
+        }
+        let weak = self.weak.clone();
+        let _ = std::thread::Builder::new().name("pax-speech-collect".into()).spawn(move || {
+            std::thread::sleep(SPEECH_COLLECT_WAIT);
+            let Some(app) = weak.upgrade() else { return };
+            if recent(&app) {
+                return;
+            }
+            log::info!(target: "o5.main", "[图鉴] 老师说要收藏但没调用工具，程序直接收藏");
+            app.spawn_collect(CollectFrom::Speech, None, None);
+        });
     }
 
     /// 等卡片的收藏：模型讲出卡片后补进图鉴（内存 + 板子上的 json）。
@@ -694,6 +744,14 @@ mod tests {
         let sharp = PreviewFrame { width: w, height: h, data: checker };
         assert_eq!(sharpness(&flat), 0.0);
         assert!(sharpness(&sharp) > BLUR_THRESHOLD * 100.0);
+    }
+
+    #[test]
+    fn collect_words_in_teacher_speech() {
+        assert!(mentions_collect("好嘞，这就帮你收起来。"));
+        assert!(mentions_collect("收进你的图鉴啦，这是你的第一个宝贝！"));
+        assert!(!mentions_collect("这是一顶报童帽，帽顶是圆圆的。"));
+        assert!(!mentions_collect("冰箱能把食物保存得更久。"));
     }
 
     #[test]

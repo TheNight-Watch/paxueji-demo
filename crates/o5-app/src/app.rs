@@ -750,6 +750,7 @@ impl App {
         if let Some((text, kind)) = last {
             if kind == TranscriptKind::Model && !text.trim().is_empty() {
                 log::info!(target: "o5.main", "[口播回合] {}", truncate_chars(&text, 200));
+                self.maybe_collect_from_speech(&text);
             }
         }
     }
