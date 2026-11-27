@@ -36,6 +36,12 @@ const RECENT_CAP: usize = 10;
 /// 低于这个清晰度提示孩子拿稳或离远一点（拉普拉斯方差，真机标定前的保守值）。
 const BLUR_THRESHOLD: f64 = 25.0;
 
+/// 「有人在说话」判定：unit 里任一 50ms 窗的电平高于这个值（dBFS）。
+/// 真机可用环境变量 PAXUEJI_VOICE_DB 调（日志里有每次切换时的电平）。
+const VOICE_DB_DEFAULT: f32 = -38.0;
+/// 听到说话后这么久内上行实时画面（盖住「问完 → 模型开口」这段）。
+const VOICE_HOLD: Duration = Duration::from_secs(6);
+
 #[derive(Default)]
 pub(super) struct Paxueji {
     pub recent: VecDeque<(Instant, PreviewFrame)>,
@@ -56,6 +62,36 @@ pub(super) struct Paxueji {
     pub card_at: Option<Instant>,
     /// 等卡片的那条收藏（id, 收藏时刻）。
     pub pending_card: Option<(String, Instant)>,
+    /// 最近一次听到小朋友说话（老师自己出声时不算）。
+    pub voice_at: Option<Instant>,
+    /// 当前是否在上行实时画面（只用于切换时记日志）。
+    pub live_uplink: bool,
+}
+
+/// 一个 unit（16k 单声道 s16）里最响的 50ms 窗电平（dBFS）。
+pub(super) fn peak_window_db(pcm16: &[u8]) -> f32 {
+    const WIN: usize = 800 * 2; // 50ms
+    pcm16
+        .chunks(WIN)
+        .filter(|w| w.len() >= 2)
+        .map(|w| {
+            let (sum, n) = w.chunks_exact(2).fold((0f64, 0usize), |(s, n), b| {
+                let v = f64::from(i16::from_le_bytes([b[0], b[1]])) / 32768.0;
+                (s + v * v, n + 1)
+            });
+            (10.0 * (sum / n as f64).max(1e-12).log10()) as f32
+        })
+        .fold(-120.0f32, f32::max)
+}
+
+fn voice_db_threshold() -> f32 {
+    static T: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *T.get_or_init(|| {
+        std::env::var("PAXUEJI_VOICE_DB")
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(VOICE_DB_DEFAULT)
+    })
 }
 
 /// 收藏从哪来：按键（含触屏「收藏」）还是模型调用 save_to_collection。
@@ -252,21 +288,48 @@ impl App {
             .max_by(|a, b| a.1.total_cmp(&b.1))
     }
 
-    /// 每个 unit 上行的画面（mic 线程每 unit 调一次）：定格时是照片，取景时是
-    /// 最近一帧实时预览（实验：对准直接问「这是什么」，不用先拍）。
+    /// mic 线程每 unit 调一次：记下小朋友是不是在说话（老师自己出声时的回声不算）。
+    pub(super) fn note_voice(&self, pcm16: &[u8]) {
+        let db = peak_window_db(pcm16);
+        if db < voice_db_threshold() {
+            return;
+        }
+        if self.audio.lock().unwrap().playing(0.5) {
+            return;
+        }
+        let mut p = self.paxueji.lock().unwrap();
+        if !p.live_uplink {
+            log::info!(target: "o5.main", "[拍学机] 听到说话（{db:.0}dB），开始给老师看实时画面");
+        }
+        p.voice_at = Some(Instant::now());
+    }
+
+    /// 每个 unit 上行的画面（mic 线程每 unit 调一次）：
+    /// - 定格时（测试通道）是照片；
+    /// - 小朋友说话后 6 秒内是最近一帧实时预览（对准直接问「这是什么」）；
+    /// - 其余时间是同尺寸灰图。
+    ///
+    /// 真机上一直给实时画面时，没人说话模型也会对着画面（尤其满屏文字）自己讲，
+    /// 甚至把「我不该说话」的思考念出来并复读；提示词压不住，所以在代码里不给它看。
     /// 服务端要求同一会话帧尺寸不变（协议层的 8×8 黑帧占位会让它直接断会话），
-    /// 所以只上行和定格帧同尺寸的 640×480；摄像头还没出帧时用同尺寸灰图占位。
-    /// 模型「别对着取景自己讲」靠提示词约束（见 DEFAULT_TASK_PROMPT【什么时候说话】）。
+    /// 所以实时帧和灰图都是 640×480。
     pub(super) fn uplink_frame(&self) -> Option<String> {
         static BLANK: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
         let live = {
-            let p = self.paxueji.lock().unwrap();
+            let mut p = self.paxueji.lock().unwrap();
             if let Some(f) = p.frozen_jpeg.clone() {
                 return Some(f);
             }
+            let want = p.voice_at.is_some_and(|t| t.elapsed() < VOICE_HOLD);
+            if want != p.live_uplink {
+                p.live_uplink = want;
+                if !want {
+                    log::info!(target: "o5.main", "[拍学机] 安静了，画面切回灰图");
+                }
+            }
             p.recent
                 .back()
-                .filter(|(_, f)| f.width == 640 && f.height == 480)
+                .filter(|(_, f)| want && f.width == 640 && f.height == 480)
                 .map(|(_, f)| f.clone())
         };
         // 编码放在锁外（640×480 一秒一次，约十几毫秒）
@@ -631,6 +694,21 @@ mod tests {
         let sharp = PreviewFrame { width: w, height: h, data: checker };
         assert_eq!(sharpness(&flat), 0.0);
         assert!(sharpness(&sharp) > BLUR_THRESHOLD * 100.0);
+    }
+
+    #[test]
+    fn voice_peak_finds_short_loud_burst() {
+        let quiet = vec![0u8; 32000];
+        assert!(peak_window_db(&quiet) < -100.0);
+        // 1 秒里只有 100ms 在说话（约 -20dBFS）：整段平均会被稀释，窗峰值不会
+        let mut unit = vec![0u8; 32000];
+        for (i, b) in unit.chunks_exact_mut(2).enumerate().skip(4000).take(1600) {
+            let v: i16 = if i % 2 == 0 { 3300 } else { -3300 };
+            b.copy_from_slice(&v.to_le_bytes());
+        }
+        let db = peak_window_db(&unit);
+        assert!((-21.0..-19.0).contains(&db), "{db}");
+        assert!(db > VOICE_DB_DEFAULT);
     }
 
     #[test]
