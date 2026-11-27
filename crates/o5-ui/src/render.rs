@@ -232,7 +232,7 @@ impl Renderer {
         } else if view.frozen.is_some() {
             "可以随时问我问题哦"
         } else {
-            "对准想认识的东西，按「拍」"
+            "对准想认识的东西，问我「这是什么」"
         };
         self.text_mid(54, 38, hint, PX_CREAM_DIM, 16);
         self.draw_dev_badge(view, inter);

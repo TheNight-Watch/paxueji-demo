@@ -234,14 +234,27 @@ impl App {
             .max_by(|a, b| a.1.total_cmp(&b.1))
     }
 
-    /// 定格中用定格帧代替实时帧上行（mic 线程每 unit 调一次）。
-    /// 每个 unit 上行的画面：定格时是照片，取景时是一张同尺寸的纯灰图。
+    /// 每个 unit 上行的画面（mic 线程每 unit 调一次）：定格时是照片，取景时是
+    /// 最近一帧实时预览（实验：对准直接问「这是什么」，不用先拍）。
     /// 服务端要求同一会话帧尺寸不变（协议层的 8×8 黑帧占位会让它直接断会话），
-    /// 而取景画面又不能给模型看（否则它会自己对着取景讲），所以用灰图占位。
+    /// 所以只上行和定格帧同尺寸的 640×480；摄像头还没出帧时用同尺寸灰图占位。
+    /// 模型「别对着取景自己讲」靠提示词约束（见 DEFAULT_TASK_PROMPT【什么时候说话】）。
     pub(super) fn uplink_frame(&self) -> Option<String> {
         static BLANK: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-        if let Some(f) = self.paxueji.lock().unwrap().frozen_jpeg.clone() {
-            return Some(f);
+        let live = {
+            let p = self.paxueji.lock().unwrap();
+            if let Some(f) = p.frozen_jpeg.clone() {
+                return Some(f);
+            }
+            p.recent
+                .back()
+                .filter(|(_, f)| f.width == 640 && f.height == 480)
+                .map(|(_, f)| f.clone())
+        };
+        // 编码放在锁外（640×480 一秒一次，约十几毫秒）
+        let quality = self.cfg.read().unwrap().video_jpeg_quality;
+        if let Some(b64) = live.and_then(|f| f.to_jpeg_b64(quality)) {
+            return Some(b64);
         }
         BLANK
             .get_or_init(|| {

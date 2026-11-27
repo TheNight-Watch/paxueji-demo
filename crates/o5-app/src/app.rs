@@ -783,8 +783,7 @@ impl App {
                 .sum();
             o5_perf::trace_ev!("mic_unit", rms = (sum / n).sqrt() as u32);
         }
-        // 拍学机只在按下快门后让模型看画面：取景时不上行摄像头帧（协议层补黑帧），
-        // 否则模型会自己对着取景画面讲起来，抢在照片讲解前面。
+        // 拍学机：定格时上行照片，取景时上行实时预览（见 uplink_frame）。
         let video: Option<String> = self.uplink_frame();
         // tts-center 转写：扬声器出声时不喂真实音频（回声抑制），打断语音
         // 不上字幕。gate 期间改喂等长静音而非断流——断流会让服务端把残余

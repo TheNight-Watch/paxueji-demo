@@ -78,7 +78,7 @@ fn tool_hints() -> Vec<(&'static str, &'static str)> {
         ),
         (
             "show_card",
-            "孩子拍了照片、你开始讲解时，同时调用一次 show_card 把名称和 2 到 3 个短要点放上屏幕；换了新东西再调用，同一样东西不要重复调用。",
+            "孩子问你“这是什么”或者拍了照片、你开始讲解一样东西时，同时调用一次 show_card 把名称和 2 到 3 个短要点放上屏幕；换了新东西再调用，同一样东西不要重复调用。",
         ),
         (
             "web_search",
@@ -127,7 +127,7 @@ fn tool_show_card() -> Value {
         "type": "function",
         "function": {
             "name": "show_card",
-            "description": "在屏幕上显示一张知识卡片：讲解拍到的东西时调用，标题写它叫什么，points 写 2 到 3 条要点、每条不超过 12 个字、用“；”隔开。用过 web_search 时，source 填信息来源网站。",
+            "description": "在屏幕上显示一张知识卡片：讲解小朋友问到或拍到的东西时调用，标题写它叫什么，points 写 2 到 3 条要点、每条不超过 12 个字、用“；”隔开。用过 web_search 时，source 填信息来源网站。",
             "parameters": {
                 "type": "object",
                 "properties": {
