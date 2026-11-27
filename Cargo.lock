@@ -676,6 +676,7 @@ version = "0.1.0"
 dependencies = [
  "ab_glyph",
  "crossbeam-channel",
+ "jpeg-decoder",
  "libc",
  "log",
  "o5-config",
