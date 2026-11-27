@@ -82,7 +82,7 @@ fn tool_hints() -> Vec<(&'static str, &'static str)> {
         ),
         (
             "save_to_collection",
-            "小朋友说“拍照”“拍下来”“帮我保存”“收起来”“收进图鉴”时调用一次 save_to_collection；这样东西还没介绍过就顺便填 title 和 points；收好后用一句短话告诉他“收进你的图鉴啦”。",
+            "小朋友说“拍照”“拍下来”“帮我保存”“收起来”“收进图鉴”时调用一次 save_to_collection；这样东西还没介绍过就顺便填 thing 和 facts；收好后用一句短话告诉他“收进你的图鉴啦”。",
         ),
         (
             "web_search",
@@ -150,17 +150,20 @@ fn tool_show_card() -> Value {
 }
 
 /// `save_to_collection` 工具声明（拍学机图鉴：存下当前画面 + 知识卡片）。
+///
+/// 参数名必须和其他工具都不一样：真机上用过和 show_card 相同的 title / points，
+/// 服务端按参数把调用对到了 show_card 的定义上，报 O5ToolDeserializeError 直接丢弃。
 fn tool_save_to_collection() -> Value {
     json!({
         "type": "function",
         "function": {
             "name": "save_to_collection",
-            "description": "把镜头现在对着的东西收进小朋友的图鉴：保存当前照片和知识卡片。小朋友说“拍照”“拍下来”“帮我保存”“收起来”时调用。刚讲过这样东西时 title 和 points 可省略，会沿用屏幕上的卡片。",
+            "description": "把镜头现在对着的东西收进小朋友的图鉴：保存当前照片和知识卡片。小朋友说“拍照”“拍下来”“帮我保存”“收起来”时调用。刚讲过这样东西时 thing 和 facts 可省略，会沿用屏幕上的卡片。",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "title": {"type": "string", "description": "这个东西叫什么（可省略）。"},
-                    "points": {
+                    "thing": {"type": "string", "description": "这个东西叫什么（可省略）。"},
+                    "facts": {
                         "type": "string",
                         "description": "2 到 3 条小朋友能看懂的要点，用“；”隔开（可省略）。",
                     },
@@ -309,6 +312,15 @@ mod tests {
         assert!(!p.contains("delegate_task："));
         // 最后一条路由按声明顺序是 map_search
         assert!(p.ends_with("按返回的真实坐标和距离回答，不要编造或估算。"));
+    }
+
+    #[test]
+    fn collect_tool_params_differ_from_show_card() {
+        let props = |t: Value| -> Vec<String> {
+            t["function"]["parameters"]["properties"].as_object().unwrap().keys().cloned().collect()
+        };
+        let card = props(tool_show_card());
+        assert!(props(tool_save_to_collection()).iter().all(|k| !card.contains(k)));
     }
 
     #[test]

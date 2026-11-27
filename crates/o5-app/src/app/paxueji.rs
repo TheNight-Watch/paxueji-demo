@@ -372,9 +372,17 @@ impl App {
         self.spawn_collect(CollectFrom::Button, None, None);
     }
 
-    /// 模型调用 save_to_collection（参数里可带 title / points）。
+    /// 模型调用 save_to_collection（参数里可带 thing / facts，旧名 title / points 也认）。
     pub(super) fn handle_collect_tool(&self, call: &ParsedToolCall) {
-        let hint = parse_card(&o5_tools::parse_arguments(&call.arguments));
+        let mut args = o5_tools::parse_arguments(&call.arguments);
+        if let Some(obj) = args.as_object_mut() {
+            for (new, old) in [("thing", "title"), ("facts", "points")] {
+                if let Some(v) = obj.remove(new) {
+                    obj.insert(old.to_string(), v);
+                }
+            }
+        }
+        let hint = parse_card(&args);
         self.spawn_collect(CollectFrom::Tool, hint, Some(call.id.clone()));
     }
 
