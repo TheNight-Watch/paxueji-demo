@@ -10,7 +10,7 @@ use o5_perf::{Metric, PerfSnapshot, TimingSnapshot};
 
 use crate::image::{ClipRect, Color, Image};
 use crate::layout::*;
-use crate::state::{state_label, KnowledgeCard, TranscriptKind, UiView};
+use crate::state::{state_label, AlbumEntry, KnowledgeCard, TranscriptKind, UiView};
 use crate::text::{display_units, fit_units, wrap_text};
 use crate::font::FontSet;
 
@@ -45,6 +45,13 @@ pub enum TouchTarget {
     MenuOmnicam,
     MenuPerf,
     MenuAsr,
+    /// 设置页「静音」开关。
+    MenuMute,
+    /// 图鉴页：返回 / 上一页 / 下一页 / 本页第 n 格。
+    AlbumBack,
+    AlbumPrev,
+    AlbumNext,
+    AlbumCell(usize),
     Quit,
     Status,
     DevInfo,
@@ -58,6 +65,14 @@ pub struct Interaction {
     pub press_target: Option<TouchTarget>,
     /// 设备信息卡显示截止时刻。
     pub info_until: Option<Instant>,
+    /// 图鉴页打开（主界面不响应触摸）。
+    pub album_open: bool,
+    /// 图鉴当前页（0 起）。
+    pub album_page: usize,
+    /// 图鉴详情：正在看第几条（album 下标，新的在前）。
+    pub album_sel: Option<usize>,
+    /// 详情页大图缓存（收藏 id + 解码后的照片）。
+    pub album_photo: Option<(String, std::sync::Arc<Image>)>,
 }
 
 /// 折行（`wrap_text`）后避头：行首若是收尾标点，挪回上一行末尾
@@ -193,8 +208,13 @@ impl Renderer {
             .and(view.frozen_at)
             .map(|t| now.saturating_duration_since(t).as_secs_f32());
 
-        // 快门闪白：定格后 0.28s 内从白渐隐，告诉孩子「拍到了」
-        if let Some(t) = since_freeze.filter(|t| *t < PX_FLASH_S) {
+        let since_collect = view
+            .collect_fx
+            .as_ref()
+            .map(|fx| now.saturating_duration_since(fx.at).as_secs_f32());
+        // 快门 / 收藏闪白：0.28s 内从白渐隐，告诉孩子「拍到了」
+        let flash = since_freeze.into_iter().chain(since_collect).find(|t| *t < PX_FLASH_S);
+        if let Some(t) = flash {
             let a = ((1.0 - t / PX_FLASH_S) * 210.0) as u8;
             self.canvas
                 .fill_round_rect(0, 0, self.screen_w, self.screen_h, 0, PX_WHITE, a);
@@ -218,6 +238,56 @@ impl Renderer {
         }
         self.draw_transcript(SUBTITLE_TOP, SUBTITLE_BOTTOM, view);
         self.draw_buttons(view, inter);
+        if let (Some(fx), Some(t)) = (&view.collect_fx, since_collect) {
+            let thumb = std::sync::Arc::clone(&fx.thumb);
+            self.draw_collect_fx(&thumb, t);
+        }
+    }
+
+    /// 收藏动效：缩略图从画面中央缩小飞进右下角「图鉴」按钮，
+    /// 同时右上角滑出「已收进图鉴」提示，停留一会儿后淡出。
+    fn draw_collect_fx(&mut self, thumb: &Image, t: f32) {
+        if t < PX_COLLECT_FLY_S {
+            let k = t / PX_COLLECT_FLY_S;
+            let e = 1.0 - (1.0 - k) * (1.0 - k); // ease-out
+            let scale = 1.4 - 1.15 * e;
+            let w = (ALBUM_THUMB_W as f32 * scale).max(8.0) as i32;
+            let h = (ALBUM_THUMB_H as f32 * scale).max(6.0) as i32;
+            let album_btn = self.buttons.iter().find(|b| b.action == ButtonAction::Album).copied();
+            let (tx, ty) = album_btn
+                .map(|b| (b.x + b.w / 2, b.y + b.h / 2))
+                .unwrap_or((self.screen_w - 70, self.screen_h - 40));
+            let (sx, sy) = (self.screen_w / 2, self.screen_h / 2 - 30);
+            let cx = sx + ((tx - sx) as f32 * e) as i32;
+            let cy = sy + ((ty - sy) as f32 * e) as i32;
+            let (x, y) = (cx - w / 2, cy - h / 2);
+            self.canvas.fill_round_rect(x - 5, y - 5, w + 10, h + 10, 8, PX_WHITE, 255);
+            let small = thumb.scaled(w as u32, h as u32);
+            self.canvas.draw_image(x, y, &small);
+        }
+        let t2 = t - 0.25;
+        if !(0.0..PX_COLLECT_TOAST_S).contains(&t2) {
+            return;
+        }
+        let text = "已收进图鉴！";
+        let size = 21;
+        let (h, mini_w, mini_h) = (52, 48, 36);
+        let w = 12 + mini_w + 12 + self.text_w(text, size) + 20;
+        let slide = (1.0 - (t2 / 0.25).min(1.0)).powi(2);
+        let x = self.screen_w - 12 - w + (slide * (w + 20) as f32) as i32;
+        let y = TOPBAR_H + 8;
+        let fade = ((PX_COLLECT_TOAST_S - t2) / 0.4).clamp(0.0, 1.0);
+        let op = (fade * 255.0) as u8;
+        self.canvas
+            .fill_round_rect(x + 2, y + 4, w, h, h / 2, Color(0, 0, 0), (fade * 60.0) as u8);
+        self.canvas.fill_round_rect(x, y, w, h, h / 2, PAXUEJI_ORANGE, op);
+        if fade > 0.6 {
+            let mini = thumb.scaled(mini_w as u32, mini_h as u32);
+            let (mx, my) = (x + 14, y + (h - mini_h) / 2);
+            self.canvas.fill_rect(mx - 2, my - 2, mini_w + 4, mini_h + 4, PX_WHITE);
+            self.canvas.draw_image(mx, my, &mini);
+            self.text_mid(x + 14 + mini_w + 12, y + h / 2, text, PX_WHITE, size);
+        }
     }
 
     /// 顶栏：暖深棕半透明条 + 圆形 logo + 标题/提示 + 状态胶囊 + 退出。
@@ -232,7 +302,7 @@ impl Renderer {
         } else if view.frozen.is_some() {
             "可以随时问我问题哦"
         } else {
-            "对准想认识的东西，问我「这是什么」"
+            "对准东西问我，说「收起来」存进图鉴"
         };
         self.text_mid(54, 38, hint, PX_CREAM_DIM, 16);
         self.draw_dev_badge(view, inter);
@@ -267,7 +337,7 @@ impl Renderer {
         self.text_center(qx + 31, 26, "退出", PX_CREAM, 17);
     }
 
-    /// 底部三个按钮：更多 / 快门 / 静音（几何与命中区不变，只换画法）。
+    /// 底部三个按钮：更多 / 收藏 / 图鉴（几何与命中区不变，只换画法）。
     fn draw_buttons(&mut self, view: &UiView, inter: &Interaction) {
         let labels = self.button_labels(view);
         let buttons: Vec<Button> = self.buttons.to_vec();
@@ -276,13 +346,8 @@ impl Renderer {
             let (x, y, w, h) = (b.x, b.y + 4, b.w, b.h - 8);
             let (cx, cy) = (x + w / 2, y + h / 2);
             match b.action {
-                ButtonAction::Shutter => {
-                    let frozen = view.frozen.is_some();
-                    let (bg, fg) = if frozen {
-                        (PX_CREAM, PX_ORANGE_DEEP)
-                    } else {
-                        (PAXUEJI_ORANGE, PX_WHITE)
-                    };
+                ButtonAction::Collect => {
+                    let (bg, fg) = (PAXUEJI_ORANGE, PX_WHITE);
                     let bg = if pressed { bg.brighten(30) } else { bg };
                     // 软阴影 + 胶囊 + 白描边
                     self.canvas
@@ -290,7 +355,7 @@ impl Renderer {
                     self.canvas.fill_round_rect(x, y, w, h, h / 2, bg, 255);
                     self.canvas.stroke_round_rect(x, y, w, h, h / 2, 3, PX_WHITE);
                     // 快门图标：圆环 + 实心点
-                    let size = if frozen { 26 } else { SHUTTER_FONT };
+                    let size = 30;
                     let tw = self.text_w(labels[i], size);
                     let icon_r = 15;
                     let total = icon_r * 2 + 12 + tw;
@@ -299,12 +364,22 @@ impl Renderer {
                     self.canvas.fill_circle(ix, cy, 7, fg, 255);
                     self.text_mid(ix + icon_r + 12, cy, labels[i], fg, size);
                 }
-                ButtonAction::Mute if view.muted => {
-                    let bg = if pressed { PX_CREAM.brighten(20) } else { PX_CREAM };
-                    self.canvas.fill_round_rect(x, y, w, h, PX_R_BTN, bg, 255);
+                ButtonAction::Album => {
+                    let op = if pressed { 240 } else { 200 };
+                    self.canvas.fill_round_rect(x, y, w, h, PX_R_BTN, PX_WARM_DARK, op);
                     self.canvas
-                        .stroke_round_rect(x, y, w, h, PX_R_BTN, 2, PAXUEJI_ORANGE);
-                    self.text_center(cx, cy, labels[i], PX_ORANGE_DEEP, 24);
+                        .stroke_round_rect(x, y, w, h, PX_R_BTN, 2, PX_CREAM_DIM);
+                    self.text_center(cx, cy, labels[i], PX_CREAM, 24);
+                    // 收藏数角标
+                    let n = view.album.len();
+                    if n > 0 {
+                        let label = if n > 99 { "99+".to_string() } else { n.to_string() };
+                        let bw = (self.text_w(&label, 16) + 14).max(26);
+                        let (bx, by) = (x + w - bw + 6, y - 8);
+                        self.canvas.fill_round_rect(bx, by, bw, 26, 13, PAXUEJI_ORANGE, 255);
+                        self.canvas.stroke_round_rect(bx, by, bw, 26, 13, 2, PX_WHITE);
+                        self.text_center(bx + bw / 2, by + 13, &label, PX_WHITE, 16);
+                    }
                 }
                 _ => {
                     let op = if pressed { 240 } else { 200 };
@@ -486,10 +561,8 @@ impl Renderer {
         }
     }
 
-    fn button_labels(&self, view: &UiView) -> [&'static str; 3] {
-        let shutter = if view.frozen.is_some() { "再拍一张" } else { "拍" };
-        let mute = if view.muted { "已静音" } else { "静音" };
-        ["更多", shutter, mute]
+    fn button_labels(&self, _view: &UiView) -> [&'static str; 3] {
+        ["更多", "收藏", "图鉴"]
     }
 
     // ------------------------------------------------------------------
@@ -649,6 +722,22 @@ impl Renderer {
             17,
         );
 
+        // 静音开关（底部按钮让给了「图鉴」）
+        let (mx, my, mw, mh) = MENU_MUTE;
+        self.canvas
+            .fill_round_rect(mx + 2, my + 4, mw, mh, PX_R_CARD, Color(0, 0, 0), 25);
+        let pressed = inter.press_target == Some(TouchTarget::MenuMute);
+        let row_bg = if pressed { PX_CREAM_DIM } else { PX_WHITE };
+        self.canvas.fill_round_rect(mx, my, mw, mh, PX_R_CARD, row_bg, 255);
+        self.text_mid(mx + 20, my + 24, "静音", PX_BROWN, 22);
+        self.text_mid(mx + 20, my + 50, "打开后老师不出声，只显示字幕", PX_BROWN_SOFT, 16);
+        let (sw, sh) = (78, 40);
+        let (sx, sy) = (mx + mw - 20 - sw, my + (mh - sh) / 2);
+        let on = view.muted;
+        self.canvas.fill_round_rect(sx, sy, sw, sh, sh / 2, if on { PAXUEJI_ORANGE } else { PX_CREAM_DIM }, 255);
+        let kx = if on { sx + sw - sh / 2 } else { sx + sh / 2 };
+        self.canvas.fill_circle(kx, sy + sh / 2, sh / 2 - 4, PX_WHITE, 255);
+
         // 底部说明
         self.text_center(
             self.screen_w / 2,
@@ -664,6 +753,166 @@ impl Renderer {
             PX_BROWN_SOFT,
             16,
         );
+    }
+
+    // ------------------------------------------------------------------
+    // 图鉴页
+    // ------------------------------------------------------------------
+
+    /// 图鉴页数（至少 1 页）。
+    pub fn album_pages(n: usize) -> usize {
+        n.div_ceil(ALBUM_PER_PAGE).max(1)
+    }
+
+    /// 橙色顶栏 + 「‹ 返回」胶囊 + 居中标题（设置页同款）。
+    fn draw_page_header(&mut self, title: &str, back_pressed: bool) {
+        self.canvas
+            .fill_rect(0, 0, self.screen_w, TOPBAR_H, PAXUEJI_ORANGE);
+        let (bx, by, bw, bh) = MENU_BACK;
+        let back_op = if back_pressed { 120 } else { 60 };
+        self.canvas.fill_round_rect(bx, by, bw - 20, bh, bh / 2, PX_WHITE, back_op);
+        self.text_center(bx + (bw - 20) / 2, by + bh / 2, "‹ 返回", PX_WHITE, 19);
+        self.text_center(self.screen_w / 2, TOPBAR_H / 2, title, PX_WHITE, 24);
+    }
+
+    /// 翻页胶囊（到头了画成浅色、不可点）。
+    fn draw_pager_btn(&mut self, zone: (i32, i32, i32, i32), label: &str, enabled: bool, pressed: bool) {
+        let (x, y, w, h) = zone;
+        let (x, y, w, h) = (x, y + 6, w, h - 12);
+        if enabled {
+            let bg = if pressed { PX_ORANGE_DEEP } else { PAXUEJI_ORANGE };
+            self.canvas
+                .fill_round_rect(x + 2, y + 4, w, h, h / 2, Color(0, 0, 0), 40);
+            self.canvas.fill_round_rect(x, y, w, h, h / 2, bg, 255);
+            self.text_center(x + w / 2, y + h / 2, label, PX_WHITE, 22);
+        } else {
+            self.canvas.fill_round_rect(x, y, w, h, h / 2, PX_CREAM_DIM, 255);
+            self.text_center(x + w / 2, y + h / 2, label, PX_BROWN_SOFT, 22);
+        }
+    }
+
+    /// 图鉴网格：4×2 缩略图 + 名字，底部翻页。
+    pub fn draw_album(&mut self, view: &UiView, inter: &Interaction) {
+        self.canvas.fill_rect(0, 0, self.screen_w, self.screen_h, PX_CREAM);
+        let n = view.album.len();
+        self.draw_page_header("我的图鉴", inter.press_target == Some(TouchTarget::AlbumBack));
+        if n > 0 {
+            let count = format!("共 {n} 个");
+            let cw = self.text_w(&count, 18);
+            self.text_mid(self.screen_w - 20 - cw, TOPBAR_H / 2, &count, PX_CREAM, 18);
+        }
+        if n == 0 {
+            let cx = self.screen_w / 2;
+            self.canvas.fill_circle(cx, 170, 54, PX_CREAM_DIM, 255);
+            self.text_center(cx, 170, "空", PX_BROWN_SOFT, 44);
+            self.text_center(cx, 262, "图鉴里还没有东西哦", PX_BROWN, 24);
+            self.text_center(cx, 302, "对准想认识的东西，说「帮我收起来」", PX_BROWN_SOFT, 19);
+            self.text_center(cx, 332, "或者按一下「收藏」", PX_BROWN_SOFT, 19);
+            return;
+        }
+        let pages = Self::album_pages(n);
+        let page = inter.album_page.min(pages - 1);
+        let start = page * ALBUM_PER_PAGE;
+        let entries: Vec<AlbumEntry> = view.album[start..(start + ALBUM_PER_PAGE).min(n)].to_vec();
+        for (i, e) in entries.iter().enumerate() {
+            let (x, y) = album_cell_xy(i);
+            let pressed = inter.press_target == Some(TouchTarget::AlbumCell(i));
+            let (fw, fh) = (ALBUM_THUMB_W + 8, ALBUM_CELL_H + 4);
+            self.canvas
+                .fill_round_rect(x - 4 + 2, y - 4 + 4, fw, fh, 12, Color(0, 0, 0), 30);
+            self.canvas.fill_round_rect(x - 4, y - 4, fw, fh, 12, PX_WHITE, 255);
+            if pressed {
+                self.canvas
+                    .stroke_round_rect(x - 4, y - 4, fw, fh, 12, 3, PAXUEJI_ORANGE);
+            }
+            if e.thumb.width as i32 == ALBUM_THUMB_W && e.thumb.height as i32 == ALBUM_THUMB_H {
+                self.canvas.draw_image(x, y, &e.thumb);
+            } else {
+                let t = e.thumb.scaled(ALBUM_THUMB_W as u32, ALBUM_THUMB_H as u32);
+                self.canvas.draw_image(x, y, &t);
+            }
+            let title = fit_units(e.title(), (ALBUM_THUMB_W - 8) as f64 / 18.0);
+            let fg = if e.card.is_some() { PX_BROWN } else { PX_BROWN_SOFT };
+            self.text_center(x + ALBUM_THUMB_W / 2, y + ALBUM_THUMB_H + 17, &title, fg, 18);
+            // 最新的一张标个「新」
+            if start + i == 0 {
+                self.canvas.fill_round_rect(x + 6, y + 6, 36, 24, 12, PAXUEJI_ORANGE, 255);
+                self.text_center(x + 24, y + 18, "新", PX_WHITE, 16);
+            }
+        }
+        if pages > 1 {
+            self.draw_pager_btn(ALBUM_PREV, "‹ 上一页", page > 0, inter.press_target == Some(TouchTarget::AlbumPrev));
+            self.draw_pager_btn(ALBUM_NEXT, "下一页 ›", page + 1 < pages, inter.press_target == Some(TouchTarget::AlbumNext));
+            let label = format!("{} / {}", page + 1, pages);
+            self.text_center(self.screen_w / 2, ALBUM_PREV.1 + ALBUM_PREV.3 / 2, &label, PX_BROWN, 22);
+        } else {
+            self.text_center(
+                self.screen_w / 2,
+                ALBUM_PREV.1 + ALBUM_PREV.3 / 2,
+                "点一张看看小松果老师当时讲了什么",
+                PX_BROWN_SOFT,
+                18,
+            );
+        }
+    }
+
+    /// 图鉴详情：照片铺满 + 当时的知识卡片 + 左右切换。
+    fn draw_album_detail(&mut self, view: &UiView, inter: &Interaction, idx: usize, e: &AlbumEntry) {
+        let photo = inter
+            .album_photo
+            .as_ref()
+            .filter(|(id, img)| *id == e.id && img.width as i32 == self.screen_w && img.height as i32 == self.screen_h)
+            .map(|(_, img)| std::sync::Arc::clone(img));
+        match photo {
+            Some(img) => self.canvas.draw_image(0, 0, &img),
+            None => {
+                // 大图还没解出来（或文件丢了）：用缩略图放大顶上
+                let big = e.thumb.scaled(self.screen_w as u32, self.screen_h as u32);
+                self.canvas.draw_image(0, 0, &big);
+            }
+        }
+        // 顶栏：暖深棕半透明 + 返回 + 名字 + 序号/时间
+        self.canvas
+            .fill_round_rect(0, 0, self.screen_w, TOPBAR_H, 0, PX_WARM_DARK, 190);
+        let (bx, by, bw, bh) = MENU_BACK;
+        let back_op = if inter.press_target == Some(TouchTarget::AlbumBack) { 140 } else { 70 };
+        self.canvas.fill_round_rect(bx, by, bw - 20, bh, bh / 2, PX_WHITE, back_op);
+        self.text_center(bx + (bw - 20) / 2, by + bh / 2, "‹ 图鉴", PX_CREAM, 19);
+        let n = view.album.len();
+        let title = fit_units(e.title(), 9.0);
+        self.text_mid(bx + bw - 4, TOPBAR_H / 2, &title, PX_CREAM, 22);
+        let meta = format!("{}  ·  {}/{}", e.saved_at, idx + 1, n);
+        let mw = self.text_w(&meta, 16);
+        self.text_mid(self.screen_w - 16 - mw, TOPBAR_H / 2, &meta, PX_CREAM_DIM, 16);
+
+        match &e.card {
+            Some(card) => {
+                let card = card.clone();
+                self.draw_knowledge_card(&card);
+            }
+            None => {
+                let (x, y, w) = CARD_RECT;
+                self.draw_card_frame(x, y, w, 110, 46);
+                self.text_mid(x + 16, y + 23, "还没有知识卡片", PX_WHITE, 22);
+                self.text_mid(x + 16, y + 80, "下次收藏前先问问「这是什么」", PX_BROWN_SOFT, 17);
+            }
+        }
+        // 左右切换（新的在前：‹ 更新的一张，› 更早的一张）
+        for (zone, label, enabled, target) in [
+            (DETAIL_PREV, "‹", idx > 0, TouchTarget::AlbumPrev),
+            (DETAIL_NEXT, "›", idx + 1 < n, TouchTarget::AlbumNext),
+        ] {
+            if !enabled {
+                continue;
+            }
+            let (x, y, w, _) = zone;
+            let r = w / 2 - 6;
+            let (cx, cy) = (x + w / 2, y + w / 2);
+            let pressed = inter.press_target == Some(target);
+            self.canvas.fill_circle(cx, cy, r, PX_WARM_DARK, if pressed { 240 } else { 190 });
+            self.canvas.stroke_circle(cx, cy, r, 2, PX_CREAM_DIM);
+            self.text_center(cx, cy - 2, label, PX_CREAM, 34);
+        }
     }
 
     /// 顶栏设备编号徽章（config 的 device.label；空则不画）：标题右侧小胶囊。
@@ -711,6 +960,11 @@ impl Renderer {
     ) {
         if inter.menu_open {
             self.draw_menu(view, inter);
+        } else if inter.album_open {
+            match inter.album_sel.and_then(|i| view.album.get(i).map(|e| (i, e))) {
+                Some((i, e)) => self.draw_album_detail(view, inter, i, e),
+                None => self.draw_album(view, inter),
+            }
         } else {
             self.draw_main(view, inter, snap, perf);
         }
@@ -813,8 +1067,8 @@ mod tests {
         let (snap, perf) = empty_snap();
         r.draw_main(&settled(&st), &Interaction::default(), &snap, &perf);
         assert_eq!(r.canvas.pixel(300, 200).unwrap(), Color(200, 200, 200));
-        // 定格后快门变成奶油底「再拍一张」
-        assert_eq!(r.canvas.pixel(320, 386).unwrap(), PX_CREAM);
+        // 「收藏」按钮不随定格变化
+        assert_eq!(r.canvas.pixel(320, 386).unwrap(), PAXUEJI_ORANGE);
         st.set_frozen(None);
         r.draw_main(&st.snapshot(), &Interaction::default(), &snap, &perf);
         assert_eq!(r.canvas.pixel(300, 200).unwrap(), Color(10, 10, 10));
@@ -884,14 +1138,104 @@ mod tests {
             ..Default::default()
         };
         r.draw_menu(&st.snapshot(), &inter);
-        // 原摄像头 / 性能面板 / ASR 开关位置现在都是奶油底
-        for y in [300, 337, 456] {
+        // 原摄像头 / ASR 开关位置是奶油底；性能面板的位置换成了白底「静音」行
+        for y in [270, 380, 456] {
             assert_eq!(r.canvas.pixel(30, y).unwrap(), PX_CREAM, "y={y}");
         }
-        // 关掉摄像头也不会在设置页出现开关色块
-        st.set_camera_on(false);
+        assert_eq!(r.canvas.pixel(30, 300).unwrap(), PX_WHITE);
+        // 静音开关：关 = 浅色轨道，开 = 橙色轨道
+        let (mx, my, mw, mh) = MENU_MUTE;
+        let (kx, ky) = (mx + mw - 20 - 78 + 60, my + mh / 2);
+        assert_eq!(r.canvas.pixel(kx + 10, ky).unwrap(), PX_CREAM_DIM);
+        st.set_muted(true);
         r.draw_menu(&st.snapshot(), &inter);
-        assert_eq!(r.canvas.pixel(30, 300).unwrap(), PX_CREAM);
+        assert_eq!(r.canvas.pixel(mx + mw - 20 - 78 + 8, ky).unwrap(), PAXUEJI_ORANGE);
+    }
+
+    fn entry(id: &str, card: Option<KnowledgeCard>, shade: u8) -> AlbumEntry {
+        AlbumEntry {
+            id: id.into(),
+            saved_at: "11月27日 19:30".into(),
+            card,
+            thumb: std::sync::Arc::new(
+                Image::from_rgb(ALBUM_THUMB_W as u32, ALBUM_THUMB_H as u32, vec![shade; (ALBUM_THUMB_W * ALBUM_THUMB_H * 3) as usize]).unwrap(),
+            ),
+            photo_path: "/nonexistent.jpg".into(),
+        }
+    }
+
+    #[test]
+    fn album_grid_draws_thumbs_and_empty_state() {
+        let st = SharedUiState::new();
+        let mut r = renderer();
+        let (snap, perf) = empty_snap();
+        let inter = Interaction { album_open: true, ..Default::default() };
+        r.draw_frame(&st.snapshot(), &inter, Instant::now(), &snap, &perf);
+        assert_eq!(r.canvas.pixel(320, 450).unwrap(), PX_CREAM, "空图鉴只有提示文字");
+        let card = KnowledgeCard { title: "苹果".into(), points: vec!["很甜".into()], source: None };
+        st.set_album((0..10).map(|i| entry(&format!("{i}"), Some(card.clone()), 20 + i as u8)).collect());
+        r.draw_frame(&st.snapshot(), &inter, Instant::now(), &snap, &perf);
+        // 第 2 格缩略图（避开第 1 格的「新」角标）
+        let (x, y) = album_cell_xy(1);
+        assert_eq!(r.canvas.pixel(x + 70, y + 60).unwrap(), Color(21, 21, 21));
+        let (x, y) = album_cell_xy(7);
+        assert_eq!(r.canvas.pixel(x + 70, y + 60).unwrap(), Color(27, 27, 27));
+        // 两页：「下一页」是橙色，「上一页」是灰的
+        assert_eq!(r.canvas.pixel(ALBUM_NEXT.0 + 20, ALBUM_NEXT.1 + 14).unwrap(), PAXUEJI_ORANGE);
+        assert_eq!(r.canvas.pixel(ALBUM_PREV.0 + 20, ALBUM_PREV.1 + 14).unwrap(), PX_CREAM_DIM);
+        let inter2 = Interaction { album_open: true, album_page: 1, ..Default::default() };
+        r.draw_frame(&st.snapshot(), &inter2, Instant::now(), &snap, &perf);
+        let (x, y) = album_cell_xy(1);
+        assert_eq!(r.canvas.pixel(x + 70, y + 60).unwrap(), Color(29, 29, 29));
+        let (x, y) = album_cell_xy(2);
+        assert_eq!(r.canvas.pixel(x + 70, y + 60).unwrap(), PX_CREAM, "第二页只有 2 格");
+    }
+
+    #[test]
+    fn album_detail_shows_photo_and_card() {
+        let st = SharedUiState::new();
+        let card = KnowledgeCard { title: "苹果".into(), points: vec!["很甜".into()], source: None };
+        st.set_album(vec![entry("a", Some(card), 50), entry("b", None, 60)]);
+        let mut r = renderer();
+        let (snap, perf) = empty_snap();
+        let photo = std::sync::Arc::new(Image::from_rgb(640, 480, vec![90; 640 * 480 * 3]).unwrap());
+        let inter = Interaction {
+            album_open: true,
+            album_sel: Some(0),
+            album_photo: Some(("a".into(), photo)),
+            ..Default::default()
+        };
+        r.draw_frame(&st.snapshot(), &inter, Instant::now(), &snap, &perf);
+        assert_eq!(r.canvas.pixel(100, 200).unwrap(), Color(90, 90, 90), "大图铺满");
+        let (cx, cy, _) = CARD_RECT;
+        assert_eq!(r.canvas.pixel(cx + 200, cy + 8).unwrap(), PAXUEJI_ORANGE, "右侧是卡片标题条");
+        // 大图缓存不是这条时，用缩略图放大顶上
+        let inter2 = Interaction { album_open: true, album_sel: Some(1), ..Default::default() };
+        r.draw_frame(&st.snapshot(), &inter2, Instant::now(), &snap, &perf);
+        assert_eq!(r.canvas.pixel(100, 200).unwrap(), Color(60, 60, 60));
+    }
+
+    #[test]
+    fn collect_fx_flashes_and_shows_toast() {
+        let st = SharedUiState::new();
+        st.push_album(entry("a", None, 77));
+        let mut r = renderer();
+        let (snap, perf) = empty_snap();
+        let mut v = st.snapshot();
+        r.draw_main(&v, &Interaction::default(), &snap, &perf);
+        // 刚收藏：整屏闪白（取一个远离缩略图和按钮的点）
+        assert!(r.canvas.pixel(20, 200).unwrap().0 > 150);
+        // 1 秒后：闪白结束，右上角是橙色提示
+        v.collect_fx.as_mut().unwrap().at = Instant::now() - std::time::Duration::from_secs(1);
+        r.draw_main(&v, &Interaction::default(), &snap, &perf);
+        assert_eq!(r.canvas.pixel(20, 200).unwrap(), COLOR_BG);
+        assert_eq!(r.canvas.pixel(SCREEN_W - 30, TOPBAR_H + 8 + 26).unwrap(), PAXUEJI_ORANGE);
+        // 「图鉴」按钮右上角有数量角标
+        assert_eq!(v.album.len(), 1);
+        // 过了停留时长：提示收起
+        v.collect_fx.as_mut().unwrap().at = Instant::now() - std::time::Duration::from_secs(10);
+        r.draw_main(&v, &Interaction::default(), &snap, &perf);
+        assert_eq!(r.canvas.pixel(SCREEN_W - 30, TOPBAR_H + 8 + 26).unwrap(), COLOR_BG);
     }
 
     #[test]

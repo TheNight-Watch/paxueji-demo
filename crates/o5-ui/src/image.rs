@@ -82,6 +82,57 @@ impl Image {
         })
     }
 
+    /// 区域平均缩放（图鉴缩略图用；放大时退化为最近邻）。
+    pub fn scaled(&self, w: u32, h: u32) -> Image {
+        let mut out = Image::new(w, h);
+        if self.width == 0 || self.height == 0 || w == 0 || h == 0 {
+            return out;
+        }
+        let (sw, sh) = (self.width as usize, self.height as usize);
+        for y in 0..h as usize {
+            let y0 = y * sh / h as usize;
+            let y1 = ((y + 1) * sh / h as usize).max(y0 + 1).min(sh);
+            for x in 0..w as usize {
+                let x0 = x * sw / w as usize;
+                let x1 = ((x + 1) * sw / w as usize).max(x0 + 1).min(sw);
+                let mut acc = [0u32; 3];
+                for yy in y0..y1 {
+                    let row = yy * sw * 3;
+                    for xx in x0..x1 {
+                        let i = row + xx * 3;
+                        acc[0] += self.data[i] as u32;
+                        acc[1] += self.data[i + 1] as u32;
+                        acc[2] += self.data[i + 2] as u32;
+                    }
+                }
+                let n = ((y1 - y0) * (x1 - x0)) as u32;
+                let o = (y * w as usize + x) * 3;
+                out.data[o] = (acc[0] / n) as u8;
+                out.data[o + 1] = (acc[1] / n) as u8;
+                out.data[o + 2] = (acc[2] / n) as u8;
+            }
+        }
+        out
+    }
+
+    /// 解码 JPEG（图鉴照片）。`max` 给出时让解码器按 DCT 1/2、1/4、1/8 缩放，
+    /// 解出不小于 `max` 的最小尺寸（缩略图加载快很多）。只支持 RGB / 灰度。
+    pub fn decode_jpeg(bytes: &[u8], max: Option<(u16, u16)>) -> Option<Image> {
+        let mut dec = jpeg_decoder::Decoder::new(bytes);
+        if let Some((w, h)) = max {
+            dec.scale(w, h).ok()?;
+        }
+        let pixels = dec.decode().ok()?;
+        let info = dec.info()?;
+        let (w, h) = (info.width as u32, info.height as u32);
+        let data = match info.pixel_format {
+            jpeg_decoder::PixelFormat::RGB24 => pixels,
+            jpeg_decoder::PixelFormat::L8 => pixels.iter().flat_map(|&v| [v, v, v]).collect(),
+            _ => return None,
+        };
+        Image::from_rgb(w, h, data)
+    }
+
     #[inline]
     fn stride(&self) -> usize {
         self.width as usize * 3

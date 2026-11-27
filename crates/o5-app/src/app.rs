@@ -36,6 +36,7 @@ use serde_json::Value;
 
 use crate::prompt;
 
+mod album;
 mod paxueji;
 
 /// 开口兜底节拍：回填后等模型开口的时限（cpm-harness speakNudge 口径）。
@@ -1100,6 +1101,7 @@ impl App {
         let ui_cfg = self.cfg.read().unwrap().clone();
         self.wait_camera_first_frame(Duration::from_secs(10));
         self.spawn_test_control();
+        self.spawn_album_load();
         let ui_thread = std::thread::Builder::new()
             .name("o5-ui".to_string())
             .spawn(move || {
@@ -1117,7 +1119,7 @@ impl App {
                 Ok(UiEvent::StartStop) => self.ui_toggle_session(),
                 Ok(UiEvent::Mute) => self.ui_toggle_mute(),
                 Ok(UiEvent::Mode) => self.ui_toggle_mode(),
-                Ok(UiEvent::Shutter) => self.ui_shutter(),
+                Ok(UiEvent::Collect) => self.ui_collect(),
                 Ok(UiEvent::VolumeChanged(v)) => self.ui_set_volume(v),
                 Ok(UiEvent::PublicNet) => self.ui_toggle_publicnet(),
                 Ok(UiEvent::AsrToggle) => self.ui_toggle_asr(),
@@ -1284,6 +1286,10 @@ impl SessionListener for App {
         self.stats.note_tool_call(call);
         if call.name == "show_card" {
             self.handle_show_card(call);
+            return;
+        }
+        if call.name == "save_to_collection" {
+            self.handle_collect_tool(call);
             return;
         }
         if self.fg_tools.foreground_names().contains(call.name.as_str()) {

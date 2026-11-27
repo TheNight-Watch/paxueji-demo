@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 
 use o5_perf::{PerfSnapshot, Timing};
 use o5_ui::{
-    DeviceInfo, FontSet, Image, Interaction, KnowledgeCard, Renderer, SessionPhase, SharedUiState,
+    AlbumEntry, DeviceInfo, FontSet, Image, Interaction, KnowledgeCard, Renderer, SessionPhase,
+    SharedUiState,
 };
 
 fn main() {
@@ -75,4 +76,54 @@ fn main() {
     st.set_volume(60);
     let menu = Interaction { menu_open: true, ..Default::default() };
     shoot("8-设置页", &st, &menu);
+
+    // —— 图鉴 ——
+    let album = Interaction { album_open: true, ..Default::default() };
+    shoot("12-空图鉴", &st, &album);
+
+    st.set_muted(false);
+    st.set_session_state(SessionPhase::Ready);
+    st.set_frozen(None);
+    st.set_cam_preview(bg.as_deref().cloned());
+    st.add_user("帮我收起来！", true);
+    let thumb = Arc::new(
+        bg.as_deref().cloned().unwrap_or_else(|| Image::new(640, 480)).scaled(144, 108),
+    );
+    let names = [
+        "银杏叶", "苹果", "小汽车", "向日葵", "企鹅绘本", "陀螺", "放大镜", "松果", "瓢虫", "铅笔",
+    ];
+    let entries: Vec<AlbumEntry> = names
+        .iter()
+        .enumerate()
+        .map(|(i, n)| AlbumEntry {
+            id: format!("{i}"),
+            saved_at: format!("11月27日 19:{:02}", 30 - i),
+            card: (i != 1).then(|| KnowledgeCard {
+                title: n.to_string(),
+                points: vec!["形状像小扇子".into(), "秋天会变成金黄色".into()],
+                source: None,
+            }),
+            thumb: Arc::clone(&thumb),
+            photo_path: "/nonexistent.jpg".into(),
+        })
+        .collect();
+    st.set_album(entries[1..].to_vec());
+    st.push_album(entries[0].clone());
+    std::thread::sleep(Duration::from_millis(120));
+    shoot("9-收藏飞入", &st, &main);
+    std::thread::sleep(Duration::from_millis(900));
+    shoot("10-已收进图鉴", &st, &main);
+
+    shoot("11-图鉴网格", &st, &album);
+    let page2 = Interaction { album_open: true, album_page: 1, ..Default::default() };
+    shoot("13-图鉴第二页", &st, &page2);
+    let detail = Interaction {
+        album_open: true,
+        album_sel: Some(0),
+        album_photo: bg.clone().map(|b| ("0".to_string(), b)),
+        ..Default::default()
+    };
+    shoot("14-图鉴详情", &st, &detail);
+    let detail2 = Interaction { album_open: true, album_sel: Some(1), ..Default::default() };
+    shoot("15-详情无卡片", &st, &detail2);
 }

@@ -81,6 +81,10 @@ fn tool_hints() -> Vec<(&'static str, &'static str)> {
             "孩子问你“这是什么”或者拍了照片、你开始讲解一样东西时，同时调用一次 show_card 把名称和 2 到 3 个短要点放上屏幕；换了新东西再调用，同一样东西不要重复调用。",
         ),
         (
+            "save_to_collection",
+            "小朋友说“拍照”“拍下来”“帮我保存”“收起来”“收进图鉴”时调用一次 save_to_collection；这样东西还没介绍过就顺便填 title 和 points；收好后用一句短话告诉他“收进你的图鉴啦”。",
+        ),
+        (
             "web_search",
             "需要简单联网搜索时直接用 web_search，简洁转述当前可见结果，保留必要条件并按需追问；复杂检索交给 delegate_task。",
         ),
@@ -139,6 +143,29 @@ fn tool_show_card() -> Value {
                     "source": {"type": "string", "description": "信息来源网站（可省略）。"},
                 },
                 "required": ["title", "points"],
+                "additionalProperties": false,
+            },
+        },
+    })
+}
+
+/// `save_to_collection` 工具声明（拍学机图鉴：存下当前画面 + 知识卡片）。
+fn tool_save_to_collection() -> Value {
+    json!({
+        "type": "function",
+        "function": {
+            "name": "save_to_collection",
+            "description": "把镜头现在对着的东西收进小朋友的图鉴：保存当前照片和知识卡片。小朋友说“拍照”“拍下来”“帮我保存”“收起来”时调用。刚讲过这样东西时 title 和 points 可省略，会沿用屏幕上的卡片。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string", "description": "这个东西叫什么（可省略）。"},
+                    "points": {
+                        "type": "string",
+                        "description": "2 到 3 条小朋友能看懂的要点，用“；”隔开（可省略）。",
+                    },
+                },
+                "required": [],
                 "additionalProperties": false,
             },
         },
@@ -209,7 +236,7 @@ pub fn compose_task_prompt(task_prompt: &str, tool_names: &[String]) -> String {
 ///
 /// 返回 `(tools JSON 数组, 工具名列表)`。
 pub fn build_session_tools(cfg: &Config, fg_tools: &ToolExecutor) -> (Value, Vec<String>) {
-    let mut tools: Vec<Value> = vec![tool_show_card(), tool_get_time()];
+    let mut tools: Vec<Value> = vec![tool_show_card(), tool_save_to_collection(), tool_get_time()];
     if let Some(defs) = fg_tools.foreground_definitions().as_array() {
         tools.extend(defs.iter().cloned());
     }
@@ -290,7 +317,10 @@ mod tests {
         assert!(!cfg.bg_enabled);
         let exec = ToolExecutor::new("", "", "", "", "");
         let (tools, names) = build_session_tools(&cfg, &exec);
-        assert_eq!(names, vec!["show_card", "get_current_time", "web_search", "map_search"]);
+        assert_eq!(
+            names,
+            vec!["show_card", "get_current_time", "web_search", "map_search", "save_to_collection"]
+        );
         // delegate_task 追加在最后（配置后台后）
         let mut cfg2 = Config::defaults();
         cfg2.bg_enabled = true;
@@ -298,13 +328,20 @@ mod tests {
         let (tools2, names2) = build_session_tools(&cfg2, &exec);
         assert_eq!(
             names2,
-            vec!["show_card", "get_current_time", "web_search", "map_search", "delegate_task"]
+            vec![
+                "show_card",
+                "get_current_time",
+                "web_search",
+                "map_search",
+                "save_to_collection",
+                "delegate_task"
+            ]
         );
         // 声明结构可序列化（进 session.init 的 system.tools）
-        assert!(tools.as_array().unwrap().len() == 4);
-        assert!(tools2.as_array().unwrap().len() == 5);
+        assert!(tools.as_array().unwrap().len() == 5);
+        assert!(tools2.as_array().unwrap().len() == 6);
         assert_eq!(
-            tools2[4]["function"]["name"].as_str().unwrap(),
+            tools2[5]["function"]["name"].as_str().unwrap(),
             "delegate_task"
         );
         assert_eq!(

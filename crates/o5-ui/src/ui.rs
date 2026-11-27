@@ -17,6 +17,7 @@ use o5_perf::{PerfMonitor, Timing};
 use crate::display::{self, DisplaySink};
 use crate::events::UiEvent;
 use crate::font::{font_candidates, FontSet};
+use crate::image::Image;
 use crate::key::ShutterKey;
 use crate::layout::*;
 use crate::render::{read_device_info, Interaction, Renderer, TouchTarget};
@@ -153,12 +154,17 @@ impl Ui {
             }
             pressed_prev = sample.pressed;
             if self.shutter_key.poll_presses() > 0 && !self.inter.menu_open && self.debounce_ok() {
-                log::info!("[拍学机] Func 键快门");
-                let _ = events.send(UiEvent::Shutter);
+                if self.inter.album_open {
+                    // 图鉴里按实体键 = 回到取景
+                    self.close_album();
+                } else {
+                    log::info!("[拍学机] Func 键收藏");
+                    let _ = events.send(UiEvent::Collect);
+                }
             }
 
             let now = t_anchor.elapsed().as_secs_f64();
-            let interval = if state.has_cam_preview() && !self.inter.menu_open {
+            let interval = if state.has_cam_preview() && !self.inter.menu_open && !self.inter.album_open {
                 CAM_FRAME_INTERVAL_S
             } else {
                 TEXT_FRAME_INTERVAL_S
@@ -219,7 +225,13 @@ impl Ui {
             if self.inter.press_target == Some(TouchTarget::MenuBar) {
                 // 点哪儿设哪儿，按下立即生效
                 self.on_bar_drag(x, state, events);
+            } else if self.inter.press_target.is_none() && in_zone(x, y, MENU_MUTE) {
+                self.inter.press_target = Some(TouchTarget::MenuMute);
             }
+            return;
+        }
+        if self.inter.album_open {
+            self.inter.press_target = self.album_target_at(x, y, state);
             return;
         }
         let btns = self.renderer.buttons_geometry();
@@ -251,7 +263,17 @@ impl Ui {
     ) {
         let target = self.inter.press_target.take();
         let Some(target) = target else { return };
-        if matches!(target, TouchTarget::Btn(_) | TouchTarget::Status) && !self.debounce_ok() {
+        let debounced = matches!(
+            target,
+            TouchTarget::Btn(_)
+                | TouchTarget::Status
+                | TouchTarget::MenuMute
+                | TouchTarget::AlbumBack
+                | TouchTarget::AlbumPrev
+                | TouchTarget::AlbumNext
+                | TouchTarget::AlbumCell(_)
+        );
+        if debounced && !self.debounce_ok() {
             log::info!("[拍学机] 防抖丢弃一次点击 {target:?}");
             return;
         }
@@ -301,6 +323,19 @@ impl Ui {
                     let _ = events.send(UiEvent::AsrToggle);
                 }
             }
+            TouchTarget::MenuMute => {
+                if in_zone(x, y, MENU_MUTE) {
+                    let _ = events.send(UiEvent::Mute);
+                }
+            }
+            TouchTarget::AlbumBack
+            | TouchTarget::AlbumPrev
+            | TouchTarget::AlbumNext
+            | TouchTarget::AlbumCell(_) => {
+                if self.album_target_at(x, y, state) == Some(target) {
+                    self.on_album_tap(target, state);
+                }
+            }
             TouchTarget::Quit => {
                 if in_quit_zone(x, y, SCREEN_W) {
                     self.quit = true; // run() 的循环条件会检查
@@ -324,12 +359,15 @@ impl Ui {
                 let b = self.renderer.buttons_geometry()[i];
                 if b.hit(x, y) {
                     match b.action {
-                        ButtonAction::Shutter => {
-                            log::info!("[拍学机] 触屏快门");
-                            let _ = events.send(UiEvent::Shutter);
+                        ButtonAction::Collect => {
+                            log::info!("[拍学机] 触屏收藏");
+                            let _ = events.send(UiEvent::Collect);
                         }
-                        ButtonAction::Mute => {
-                            let _ = events.send(UiEvent::Mute);
+                        ButtonAction::Album => {
+                            log::info!("[拍学机] 打开图鉴（{} 个）", state.album_len());
+                            self.inter.album_open = true;
+                            self.inter.album_page = 0;
+                            self.inter.album_sel = None;
                         }
                         ButtonAction::Menu => {
                             self.inter.menu_open = true;
@@ -340,6 +378,83 @@ impl Ui {
                 }
             }
         }
+    }
+
+    // -- 图鉴页 ----------------------------------------------------------
+
+    fn close_album(&mut self) {
+        self.inter.album_open = false;
+        self.inter.album_sel = None;
+        self.inter.album_photo = None;
+        self.inter.press_target = None;
+    }
+
+    /// 图鉴页（网格 / 详情）上 (x, y) 命中的控件。
+    fn album_target_at(&self, x: i32, y: i32, state: &SharedUiState) -> Option<TouchTarget> {
+        if in_zone(x, y, MENU_BACK) {
+            return Some(TouchTarget::AlbumBack);
+        }
+        let n = state.album_len();
+        if let Some(sel) = self.inter.album_sel {
+            return if in_zone(x, y, DETAIL_PREV) && sel > 0 {
+                Some(TouchTarget::AlbumPrev)
+            } else if in_zone(x, y, DETAIL_NEXT) && sel + 1 < n {
+                Some(TouchTarget::AlbumNext)
+            } else {
+                None
+            };
+        }
+        let pages = Renderer::album_pages(n);
+        let page = self.inter.album_page.min(pages - 1);
+        if in_zone(x, y, ALBUM_PREV) && page > 0 {
+            return Some(TouchTarget::AlbumPrev);
+        }
+        if in_zone(x, y, ALBUM_NEXT) && page + 1 < pages {
+            return Some(TouchTarget::AlbumNext);
+        }
+        album_cell_at(x, y)
+            .filter(|i| page * ALBUM_PER_PAGE + i < n)
+            .map(TouchTarget::AlbumCell)
+    }
+
+    fn on_album_tap(&mut self, target: TouchTarget, state: &SharedUiState) {
+        let n = state.album_len();
+        let page = self.inter.album_page.min(Renderer::album_pages(n) - 1);
+        match (target, self.inter.album_sel) {
+            (TouchTarget::AlbumBack, Some(_)) => {
+                self.inter.album_sel = None;
+                self.inter.album_photo = None;
+            }
+            (TouchTarget::AlbumBack, None) => self.close_album(),
+            (TouchTarget::AlbumPrev, Some(i)) => self.open_album_item(i.saturating_sub(1), state),
+            (TouchTarget::AlbumNext, Some(i)) => self.open_album_item((i + 1).min(n.saturating_sub(1)), state),
+            (TouchTarget::AlbumPrev, None) => self.inter.album_page = page.saturating_sub(1),
+            (TouchTarget::AlbumNext, None) => self.inter.album_page = page + 1,
+            (TouchTarget::AlbumCell(i), None) => self.open_album_item(page * ALBUM_PER_PAGE + i, state),
+            _ => {}
+        }
+    }
+
+    /// 打开详情：解码这张照片（640×480 约几十毫秒，只在点开时做一次）。
+    fn open_album_item(&mut self, idx: usize, state: &SharedUiState) {
+        let view = state.snapshot();
+        let Some(e) = view.album.get(idx) else { return };
+        self.inter.album_sel = Some(idx);
+        self.inter.album_page = idx / ALBUM_PER_PAGE;
+        let photo = std::fs::read(&e.photo_path)
+            .ok()
+            .and_then(|b| Image::decode_jpeg(&b, None))
+            .map(|img| {
+                if img.width as i32 == SCREEN_W && img.height as i32 == SCREEN_H {
+                    img
+                } else {
+                    img.scaled(SCREEN_W as u32, SCREEN_H as u32)
+                }
+            });
+        if photo.is_none() {
+            log::warn!("[图鉴] 照片读不出来：{}", e.photo_path.display());
+        }
+        self.inter.album_photo = photo.map(|img| (e.id.clone(), Arc::new(img)));
     }
 
     /// 距上次生效超过防抖窗口才放行，并记下本次时刻。
@@ -489,7 +604,9 @@ mod tests {
         let mut ui = mk_ui();
         press(&mut ui, 566, 418);
         assert_eq!(ui.interaction().press_target, Some(TouchTarget::Btn(2)));
-        assert_eq!(release(&mut ui, 566, 418, &st), vec![UiEvent::Mute]);
+        assert!(release(&mut ui, 566, 418, &st).is_empty(), "「图鉴」只是翻页，不发事件");
+        assert!(ui.interaction().album_open);
+        let mut ui = mk_ui();
         // 按下后滑出按钮再松开不触发
         press(&mut ui, 320, 418);
         assert!(release(&mut ui, 320, 300, &st).is_empty());
@@ -609,11 +726,11 @@ mod tests {
 
     #[test]
     fn menu_debug_toggles_removed() {
-        // 展示版设置页只留音量：原摄像头 / 性能面板 / 公网 / ASR 开关的位置点了都不响应
+        // 展示版设置页只留音量和静音：原摄像头 / 公网 / ASR 开关的位置点了都不响应
         let mut ui = mk_ui();
         ui.interaction_mut().menu_open = true;
         let st = SharedUiState::new();
-        for y in [267, 337, 397, 456] {
+        for y in [267, 397, 456] {
             press(&mut ui, 320, y);
             assert_eq!(ui.interaction().press_target, None, "y={y}");
             let ev = release(&mut ui, 320, y, &st);
@@ -639,18 +756,102 @@ mod tests {
     fn repeated_taps_within_window_are_dropped() {
         let mut ui = mk_ui();
         let st = SharedUiState::new();
-        press(&mut ui, 566, 418);
-        assert_eq!(release(&mut ui, 566, 418, &st), vec![UiEvent::Mute]);
-        press(&mut ui, 566, 418);
-        assert!(release(&mut ui, 566, 418, &st).is_empty(), "1 秒内的第二下是误触");
+        press(&mut ui, 320, 418);
+        assert_eq!(release(&mut ui, 320, 418, &st), vec![UiEvent::Collect]);
+        press(&mut ui, 320, 418);
+        assert!(release(&mut ui, 320, 418, &st).is_empty(), "1 秒内的第二下是误触");
     }
 
     #[test]
-    fn shutter_button_sends_shutter() {
+    fn collect_button_sends_collect() {
         let mut ui = mk_ui();
         let st = SharedUiState::new();
         press(&mut ui, 320, 410);
-        assert_eq!(release(&mut ui, 320, 410, &st), vec![UiEvent::Shutter]);
+        assert_eq!(release(&mut ui, 320, 410, &st), vec![UiEvent::Collect]);
+    }
+
+    #[test]
+    fn menu_mute_row_toggles() {
+        let mut ui = mk_ui();
+        ui.interaction_mut().menu_open = true;
+        let st = SharedUiState::new();
+        press(&mut ui, 320, 325);
+        assert_eq!(ui.interaction().press_target, Some(TouchTarget::MenuMute));
+        assert_eq!(release(&mut ui, 320, 325, &st), vec![UiEvent::Mute]);
+    }
+
+    fn album_state(n: usize) -> SharedUiState {
+        let st = SharedUiState::new();
+        let entries = (0..n)
+            .map(|i| crate::state::AlbumEntry {
+                id: format!("id{i}"),
+                saved_at: "11月27日 19:30".into(),
+                card: None,
+                thumb: Arc::new(Image::new(ALBUM_THUMB_W as u32, ALBUM_THUMB_H as u32)),
+                photo_path: "/nonexistent/x.jpg".into(),
+            })
+            .collect();
+        st.set_album(entries);
+        st
+    }
+
+    /// 图鉴页点击（绕过防抖：每次点击前清掉上次生效时刻）。
+    fn tap(ui: &mut Ui, x: i32, y: i32, st: &SharedUiState) -> Vec<UiEvent> {
+        ui.last_action = None;
+        let (tx, rx) = crossbeam_channel::bounded(4);
+        ui.on_press(x, y, st, &tx);
+        ui.on_release(x, y, st, &tx);
+        rx.try_iter().collect()
+    }
+
+    #[test]
+    fn album_grid_paging_and_detail() {
+        let mut ui = mk_ui();
+        let st = album_state(11); // 两页：8 + 3
+        tap(&mut ui, 566, 418, &st);
+        assert!(ui.interaction().album_open);
+        // 第一页没有「上一页」
+        tap(&mut ui, 90, 420, &st);
+        assert_eq!(ui.interaction().album_page, 0);
+        tap(&mut ui, 540, 420, &st);
+        assert_eq!(ui.interaction().album_page, 1);
+        // 第二页只有 3 格：第 4 格是空的
+        let (x, y) = album_cell_xy(3);
+        tap(&mut ui, x + 10, y + 10, &st);
+        assert_eq!(ui.interaction().album_sel, None);
+        // 点第 2 格 → 详情第 10 条（照片读不出来时用缩略图顶上，不崩）
+        let (x, y) = album_cell_xy(1);
+        tap(&mut ui, x + 10, y + 10, &st);
+        assert_eq!(ui.interaction().album_sel, Some(9));
+        assert!(ui.interaction().album_photo.is_none());
+        // 详情里左右切换，到头不再动
+        tap(&mut ui, 590, 430, &st);
+        assert_eq!(ui.interaction().album_sel, Some(10));
+        tap(&mut ui, 590, 430, &st);
+        assert_eq!(ui.interaction().album_sel, Some(10));
+        tap(&mut ui, 40, 430, &st);
+        assert_eq!(ui.interaction().album_sel, Some(9));
+        // 返回 → 网格 → 返回 → 主界面
+        tap(&mut ui, 50, 20, &st);
+        assert!(ui.interaction().album_open && ui.interaction().album_sel.is_none());
+        tap(&mut ui, 50, 20, &st);
+        assert!(!ui.interaction().album_open);
+    }
+
+    #[test]
+    fn album_back_bounce_is_debounced() {
+        // 触摸驱动一次点击会抖出好几个沿：详情页「返回」的抖动不能把图鉴也一起关掉
+        let mut ui = mk_ui();
+        let st = album_state(2);
+        tap(&mut ui, 566, 418, &st);
+        let (x, y) = album_cell_xy(0);
+        tap(&mut ui, x + 10, y + 10, &st);
+        assert_eq!(ui.interaction().album_sel, Some(0));
+        tap(&mut ui, 50, 20, &st);
+        let (tx, _rx) = crossbeam_channel::bounded(4);
+        ui.on_press(50, 20, &st, &tx);
+        ui.on_release(50, 20, &st, &tx);
+        assert!(ui.interaction().album_open, "抖动的第二下被防抖吃掉");
     }
 
     // —— 整帧渲染 + PNG 投递 ----------------------------------------------
