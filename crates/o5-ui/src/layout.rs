@@ -50,6 +50,46 @@ pub const MENU_OMNICAM: (i32, i32, i32, i32) = (20, 236, 600, 58); // omni模式
 pub const MENU_PERF: (i32, i32, i32, i32) = (20, 302, 600, 58); // 网络/性能面板开关
 pub const MENU_PUBNET: (i32, i32, i32, i32) = (20, 368, 600, 58); // 公网调用开关（前台端点域名换公网网关）
 pub const MENU_ASR: (i32, i32, i32, i32) = (20, 434, 600, 44); // ASR 转写开关（关=不建连接，性能测试用）
+/// 拍学机设置页「静音」开关（底部按钮让给了「图鉴」）。
+pub const MENU_MUTE: (i32, i32, i32, i32) = (16, 290, 608, 70);
+
+// 图鉴页：4×2 缩略图网格 + 底部翻页
+pub const ALBUM_COLS: usize = 4;
+pub const ALBUM_ROWS: usize = 2;
+pub const ALBUM_PER_PAGE: usize = ALBUM_COLS * ALBUM_ROWS;
+pub const ALBUM_THUMB_W: i32 = 144;
+pub const ALBUM_THUMB_H: i32 = 108;
+pub const ALBUM_GRID_X: i32 = 14;
+pub const ALBUM_GRID_Y: i32 = 66;
+pub const ALBUM_GAP_X: i32 = 12;
+/// 一格 = 缩略图 + 名字。
+pub const ALBUM_CELL_H: i32 = ALBUM_THUMB_H + 38;
+pub const ALBUM_GAP_Y: i32 = 8;
+pub const ALBUM_PREV: (i32, i32, i32, i32) = (14, 388, 160, 72);
+pub const ALBUM_NEXT: (i32, i32, i32, i32) = (466, 388, 160, 72);
+/// 详情页左右切换（底部两角的圆按钮）。
+pub const DETAIL_PREV: (i32, i32, i32, i32) = (10, 396, 76, 76);
+pub const DETAIL_NEXT: (i32, i32, i32, i32) = (554, 396, 76, 76);
+/// 收藏动效：飞行时长 /「已收进图鉴」提示停留时长（秒）。
+pub const PX_COLLECT_FLY_S: f32 = 0.7;
+pub const PX_COLLECT_TOAST_S: f32 = 2.6;
+
+/// 图鉴网格第 `i` 格（本页内序号）的缩略图左上角。
+pub fn album_cell_xy(i: usize) -> (i32, i32) {
+    let (c, r) = ((i % ALBUM_COLS) as i32, (i / ALBUM_COLS) as i32);
+    (
+        ALBUM_GRID_X + c * (ALBUM_THUMB_W + ALBUM_GAP_X),
+        ALBUM_GRID_Y + r * (ALBUM_CELL_H + ALBUM_GAP_Y),
+    )
+}
+
+/// 坐标落在网格哪一格（本页内序号）。
+pub fn album_cell_at(x: i32, y: i32) -> Option<usize> {
+    (0..ALBUM_PER_PAGE).find(|&i| {
+        let (cx, cy) = album_cell_xy(i);
+        in_zone(x, y, (cx, cy, ALBUM_THUMB_W, ALBUM_CELL_H))
+    })
+}
 /// 右上角网络/性能面板（开启时盖住指标条）。
 pub const PANEL: (i32, i32, i32, i32) = (340, 58, 300, 296);
 
@@ -84,6 +124,29 @@ pub const SUBTITLE_TOP: i32 = 282;
 pub const SUBTITLE_BOTTOM: i32 = BTN_TOP - 6;
 pub const SHUTTER_FONT: u16 = 34;
 
+/// 拍学机「温暖童趣」配色（OpenMaic 展示版）：橙色主色 + 奶油底 + 暖棕文字，
+/// 半透明面板用暖深棕，不再沿用上游 O5 的蓝灰调试配色。
+pub const PX_ORANGE_DEEP: Color = Color(214, 104, 24);
+pub const PX_CREAM: Color = Color(255, 248, 232);
+pub const PX_CREAM_DIM: Color = Color(242, 226, 198);
+pub const PX_BROWN: Color = Color(74, 52, 36);
+pub const PX_BROWN_SOFT: Color = Color(150, 120, 96);
+pub const PX_WARM_DARK: Color = Color(44, 30, 22);
+pub const PX_WHITE: Color = Color(255, 255, 255);
+pub const PX_GREEN: Color = Color(88, 186, 96);
+pub const PX_AMBER: Color = Color(245, 176, 48);
+pub const PX_RED: Color = Color(226, 86, 70);
+/// 字幕：老师（模型）/ 小朋友（转写）/ 系统提示。
+pub const PX_SUB_MODEL: Color = Color(255, 246, 230);
+pub const PX_SUB_USER: Color = Color(255, 204, 120);
+pub const PX_SUB_SYS: Color = Color(214, 200, 182);
+/// 圆角半径。
+pub const PX_R_BTN: i32 = 22;
+pub const PX_R_CARD: i32 = 16;
+/// 快门闪白时长 / 「在看」占位卡最长显示时长（秒）。
+pub const PX_FLASH_S: f32 = 0.28;
+pub const PX_LOOKING_MAX_S: f32 = 10.0;
+
 pub const COLOR_BG: Color = Color(24, 24, 28);
 pub const COLOR_PANEL: Color = Color(34, 36, 44);
 pub const COLOR_TEXT: Color = Color(235, 235, 240);
@@ -106,12 +169,13 @@ pub struct Button {
     pub action: ButtonAction,
 }
 
-/// 拍学机主界面按钮动作：更多 / 快门 / 静音（会话自动建立，模式固定全模态）。
+/// 拍学机主界面按钮动作：更多 / 收藏 / 图鉴（会话自动建立，模式固定全模态；
+/// 静音挪进了「更多」设置页）。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ButtonAction {
     Menu,
-    Shutter,
-    Mute,
+    Collect,
+    Album,
 }
 
 impl Button {
@@ -120,7 +184,7 @@ impl Button {
     }
 }
 
-/// 拍学机按钮几何：左「更多」、中间加宽的快门、右「静音」。
+/// 拍学机按钮几何：左「更多」、中间加宽的「收藏」、右「图鉴」。
 pub const SIDE_BTN_W: i32 = 120;
 pub const SHUTTER_W: i32 = 220;
 
@@ -133,9 +197,9 @@ pub fn buttons(screen_w: i32) -> [Button; 3] {
             y: BTN_TOP,
             w: SHUTTER_W,
             h: BTN_H,
-            action: ButtonAction::Shutter,
+            action: ButtonAction::Collect,
         },
-        side(screen_w - BTN_MARGIN_X - SIDE_BTN_W, ButtonAction::Mute),
+        side(screen_w - BTN_MARGIN_X - SIDE_BTN_W, ButtonAction::Album),
     ]
 }
 
@@ -166,10 +230,10 @@ mod tests {
 
     #[test]
     fn button_geometry() {
-        let [menu, shutter, mute] = buttons(SCREEN_W);
+        let [menu, shutter, album] = buttons(SCREEN_W);
         assert_eq!((menu.x, menu.w, menu.action), (14, 120, ButtonAction::Menu));
-        assert_eq!((shutter.x, shutter.w, shutter.action), (210, 220, ButtonAction::Shutter));
-        assert_eq!((mute.x, mute.w, mute.action), (506, 120, ButtonAction::Mute));
+        assert_eq!((shutter.x, shutter.w, shutter.action), (210, 220, ButtonAction::Collect));
+        assert_eq!((album.x, album.w, album.action), (506, 120, ButtonAction::Album));
         assert!(shutter.hit(320, 400));
         assert!(!shutter.hit(209, 400));
         assert!(!menu.hit(320, 400));
@@ -197,6 +261,17 @@ mod tests {
         assert!(in_zone(160, 0, DEV_BADGE_HIT));
         assert!(in_zone(279, 39, DEV_BADGE_HIT));
         assert!(!in_zone(280, 20, DEV_BADGE_HIT));
+    }
+
+    #[test]
+    fn album_grid_fits_and_hits() {
+        let (x, y) = album_cell_xy(ALBUM_PER_PAGE - 1);
+        assert!(x + ALBUM_THUMB_W <= SCREEN_W - 10);
+        assert!(y + ALBUM_CELL_H < ALBUM_PREV.1);
+        assert_eq!(album_cell_at(20, 70), Some(0));
+        assert_eq!(album_cell_at(x + 5, y + 5), Some(ALBUM_PER_PAGE - 1));
+        // 格间空隙不算
+        assert_eq!(album_cell_at(ALBUM_GRID_X + ALBUM_THUMB_W + 4, 100), None);
     }
 
     #[test]

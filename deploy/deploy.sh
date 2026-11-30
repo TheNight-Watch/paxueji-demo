@@ -62,4 +62,4 @@ if [[ $write_config == 1 ]] || ! "${SSH[@]}" "test -f $DEVICE_CONFIG"; then
 fi
 # 部署会杀掉正在跑的拍学机；它启动时击杀了桌面守护进程，这里把桌面拉回来，屏幕才不会停在旧画面
 "${SSH[@]}" "pgrep -f launcher_[d]aemon >/dev/null || systemctl start launcher.service"
-echo "已安装到 $HOST:$APP_DIR，在桌面点「拍学机」启动"
+echo "已安装到 $HOST:${APP_DIR}，在桌面点「拍学机」启动"

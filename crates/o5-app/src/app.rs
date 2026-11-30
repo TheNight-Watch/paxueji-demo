@@ -36,6 +36,7 @@ use serde_json::Value;
 
 use crate::prompt;
 
+mod album;
 mod paxueji;
 
 /// 开口兜底节拍：回填后等模型开口的时限（cpm-harness speakNudge 口径）。
@@ -749,6 +750,7 @@ impl App {
         if let Some((text, kind)) = last {
             if kind == TranscriptKind::Model && !text.trim().is_empty() {
                 log::info!(target: "o5.main", "[口播回合] {}", truncate_chars(&text, 200));
+                self.maybe_collect_from_speech(&text);
             }
         }
     }
@@ -783,8 +785,8 @@ impl App {
                 .sum();
             o5_perf::trace_ev!("mic_unit", rms = (sum / n).sqrt() as u32);
         }
-        // 拍学机只在按下快门后让模型看画面：取景时不上行摄像头帧（协议层补黑帧），
-        // 否则模型会自己对着取景画面讲起来，抢在照片讲解前面。
+        // 拍学机：小朋友说话时才上行实时预览，其余时间灰图（见 uplink_frame）。
+        self.note_voice(&pcm16);
         let video: Option<String> = self.uplink_frame();
         // tts-center 转写：扬声器出声时不喂真实音频（回声抑制），打断语音
         // 不上字幕。gate 期间改喂等长静音而非断流——断流会让服务端把残余
@@ -1101,6 +1103,7 @@ impl App {
         let ui_cfg = self.cfg.read().unwrap().clone();
         self.wait_camera_first_frame(Duration::from_secs(10));
         self.spawn_test_control();
+        self.spawn_album_load();
         let ui_thread = std::thread::Builder::new()
             .name("o5-ui".to_string())
             .spawn(move || {
@@ -1118,7 +1121,7 @@ impl App {
                 Ok(UiEvent::StartStop) => self.ui_toggle_session(),
                 Ok(UiEvent::Mute) => self.ui_toggle_mute(),
                 Ok(UiEvent::Mode) => self.ui_toggle_mode(),
-                Ok(UiEvent::Shutter) => self.ui_shutter(),
+                Ok(UiEvent::Collect) => self.ui_collect(),
                 Ok(UiEvent::VolumeChanged(v)) => self.ui_set_volume(v),
                 Ok(UiEvent::PublicNet) => self.ui_toggle_publicnet(),
                 Ok(UiEvent::AsrToggle) => self.ui_toggle_asr(),
@@ -1285,6 +1288,10 @@ impl SessionListener for App {
         self.stats.note_tool_call(call);
         if call.name == "show_card" {
             self.handle_show_card(call);
+            return;
+        }
+        if call.name == "save_to_collection" {
+            self.handle_collect_tool(call);
             return;
         }
         if self.fg_tools.foreground_names().contains(call.name.as_str()) {

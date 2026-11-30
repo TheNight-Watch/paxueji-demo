@@ -60,7 +60,7 @@ pub use layout::{
 };
 pub use render::{DeviceInfo, Interaction, Renderer, TouchTarget};
 pub use state::{
-    KnowledgeCard, SessionPhase, SharedUiState, TranscriptEntry, TranscriptKind, UiView,
+    AlbumEntry, CollectFx, KnowledgeCard, SessionPhase, SharedUiState, TranscriptEntry, TranscriptKind, UiView,
     TRANSCRIPT_CAP,
 };
 pub use touch::{TouchSample, TouchSource};

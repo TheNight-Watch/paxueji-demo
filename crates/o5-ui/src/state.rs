@@ -160,10 +160,42 @@ pub struct UiView {
     pub volume: u8,
     /// 拍学机：快门定格的画面（Some 时代替实时预览铺满屏幕）。
     pub frozen: Option<Arc<Image>>,
+    /// 拍学机：定格时刻（快门闪白、「在看」占位卡计时用）。
+    pub frozen_at: Option<Instant>,
     /// 拍学机：模型通过 show_card 推上屏的知识卡片。
     pub card: Option<KnowledgeCard>,
     /// 拍学机：联网查询状态芯片（文案 + 截止时刻；None 不显示）。
     pub tool_chip: Option<(String, Instant)>,
+    /// 图鉴：收藏过的东西（新的在前；Arc 浅拷贝）。
+    pub album: Arc<Vec<AlbumEntry>>,
+    /// 图鉴：最近一次收藏的动效（闪白 + 缩略图飞向右上角 +「已收进图鉴」）。
+    pub collect_fx: Option<CollectFx>,
+}
+
+/// 图鉴里的一条收藏：照片在板子上的路径 + 缩略图 + 当时的知识卡片。
+#[derive(Clone, Debug)]
+pub struct AlbumEntry {
+    pub id: String,
+    /// 收藏时刻（展示用，如「11月27日 19:30」）。
+    pub saved_at: String,
+    /// 当时的知识卡片；收藏时还没卡片，等模型讲完会补上。
+    pub card: Option<KnowledgeCard>,
+    pub thumb: Arc<Image>,
+    pub photo_path: std::path::PathBuf,
+}
+
+impl AlbumEntry {
+    /// 网格里显示的名字。
+    pub fn title(&self) -> &str {
+        self.card.as_ref().map(|c| c.title.as_str()).unwrap_or("神秘宝贝")
+    }
+}
+
+/// 收藏动效。
+#[derive(Clone, Debug)]
+pub struct CollectFx {
+    pub at: Instant,
+    pub thumb: Arc<Image>,
 }
 
 /// 拍学机知识卡片（show_card 工具参数）。
@@ -196,8 +228,11 @@ struct UiStateInner {
     device_label: String,
     volume: u8,
     frozen: Option<Arc<Image>>,
+    frozen_at: Option<Instant>,
     card: Option<KnowledgeCard>,
     tool_chip: Option<(String, Instant)>,
+    album: Arc<Vec<AlbumEntry>>,
+    collect_fx: Option<CollectFx>,
 }
 
 impl Default for UiStateInner {
@@ -223,8 +258,11 @@ impl Default for UiStateInner {
             device_label: String::new(),
             volume: 80,
             frozen: None,
+            frozen_at: None,
             card: None,
             tool_chip: None,
+            album: Arc::new(Vec::new()),
+            collect_fx: None,
         }
     }
 }
@@ -392,6 +430,7 @@ impl SharedUiState {
     /// 拍学机：定格 / 解除定格（解除时一并收起卡片）。
     pub fn set_frozen(&self, img: Option<Arc<Image>>) {
         let mut st = lock_write(&self.inner);
+        st.frozen_at = img.as_ref().map(|_| Instant::now());
         st.frozen = img;
         st.card = None;
     }
@@ -402,6 +441,39 @@ impl SharedUiState {
 
     pub fn set_card(&self, card: Option<KnowledgeCard>) {
         lock_write(&self.inner).card = card;
+    }
+
+    /// 当前屏上的知识卡片（收藏时一起存下）。
+    pub fn card(&self) -> Option<KnowledgeCard> {
+        lock_read(&self.inner).card.clone()
+    }
+
+    /// 图鉴：整体替换（启动时从板子上加载）。`entries` 新的在前。
+    pub fn set_album(&self, entries: Vec<AlbumEntry>) {
+        lock_write(&self.inner).album = Arc::new(entries);
+    }
+
+    /// 图鉴：新收藏放在最前，并播放收藏动效。
+    pub fn push_album(&self, entry: AlbumEntry) {
+        let mut st = lock_write(&self.inner);
+        st.collect_fx = Some(CollectFx { at: Instant::now(), thumb: Arc::clone(&entry.thumb) });
+        let mut v: Vec<AlbumEntry> = st.album.as_ref().clone();
+        v.insert(0, entry);
+        st.album = Arc::new(v);
+    }
+
+    /// 图鉴：给某条收藏补上知识卡片（收藏时模型还没讲完）。
+    pub fn set_album_card(&self, id: &str, card: KnowledgeCard) -> bool {
+        let mut st = lock_write(&self.inner);
+        let mut v: Vec<AlbumEntry> = st.album.as_ref().clone();
+        let Some(e) = v.iter_mut().find(|e| e.id == id) else { return false };
+        e.card = Some(card);
+        st.album = Arc::new(v);
+        true
+    }
+
+    pub fn album_len(&self) -> usize {
+        lock_read(&self.inner).album.len()
     }
 
     /// 查询状态芯片：显示 `secs` 秒后自动消失。
@@ -439,8 +511,11 @@ impl SharedUiState {
             device_label: st.device_label.clone(),
             volume: st.volume,
             frozen: st.frozen.clone(),
+            frozen_at: st.frozen_at,
             card: st.card.clone(),
             tool_chip: st.tool_chip.clone(),
+            album: Arc::clone(&st.album),
+            collect_fx: st.collect_fx.clone(),
         }
     }
 

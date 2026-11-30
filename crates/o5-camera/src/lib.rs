@@ -74,6 +74,11 @@ impl PreviewFrame {
         let jpeg = encode_rgb_jpeg(self.width, self.height, &self.data, quality.clamp(1, 100))?;
         Some(base64::engine::general_purpose::STANDARD.encode(jpeg))
     }
+
+    /// 图鉴存照片用：原始 JPEG 字节。
+    pub fn to_jpeg(&self, quality: u8) -> Option<Vec<u8>> {
+        encode_rgb_jpeg(self.width, self.height, &self.data, quality.clamp(1, 100))
+    }
 }
 
 /// 上行槽里的原始帧。
