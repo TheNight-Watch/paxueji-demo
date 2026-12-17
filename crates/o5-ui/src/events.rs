@@ -17,7 +17,7 @@
 //! Python `publicnet` 事件（公网调用开关）对应 `UiEvent::PublicNet`；
 //! `UiEvent::AsrToggle`（ASR 转写开关）是 Rust 版独有（性能测试用）。
 
-/// UI 事件（CONTRACTS.md 契约枚举；拍学机分叉新增 `Shutter`）。
+/// UI 事件（CONTRACTS.md 契约枚举；拍学机分叉新增 `Collect`）。
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum UiEvent {
     /// 开始/停止会话按钮。
@@ -40,8 +40,8 @@ pub enum UiEvent {
     VolumeChanged(f32),
     /// 退出 app（顶栏「退出」）。
     CloseApp,
-    /// 拍学机快门：实时取景时定格并请模型讲解，定格中则回到取景。
-    Shutter,
+    /// 拍学机「收藏」（底部按钮 / 实体键）：把当前画面和知识卡片收进图鉴。
+    Collect,
     /// 会话结果（test-pc/无人值守路径上报；UI 自身不产生）。
     SessionResult(bool),
 }

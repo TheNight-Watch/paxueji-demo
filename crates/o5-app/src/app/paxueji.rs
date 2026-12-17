@@ -1,4 +1,4 @@
-//! 拍学机：快门定格、知识卡片、联网查询芯片。
+//! 拍学机：实时对话、收藏进图鉴、知识卡片、联网查询芯片（快门定格只留给测试通道）。
 //!
 //! 定格的那一帧同时用于屏显和上行，孩子看到的就是模型看到的。「我拍了新照片」
 //! 这句话要等定格帧随下一个 unit 上行之后再发，否则模型会对着上一帧讲。
@@ -13,7 +13,22 @@ use o5_protocol::ParsedToolCall;
 use o5_ui::{Image, KnowledgeCard};
 use serde_json::Value;
 
-use super::App;
+use super::{album, App};
+
+/// 收藏时屏上的卡片多久以内算「讲的就是这样东西」。
+const CARD_FRESH: Duration = Duration::from_secs(90);
+/// 收藏时还没卡片：这么久以内模型出的第一张卡片补给这条收藏。
+const PENDING_CARD_TTL: Duration = Duration::from_secs(30);
+/// 老师嘴上说了「收起来」：等这么久看工具调用来不来，不来就兜底收藏。
+const SPEECH_COLLECT_WAIT: Duration = Duration::from_secs(3);
+/// 这段时间内已经收藏过，就当老师说的是那一次（按键后的「收进图鉴啦」等）。
+const SPEECH_COLLECT_WINDOW: Duration = Duration::from_secs(10);
+/// 老师说这些话时视为「要收藏 / 已收藏」（孩子说「收起来」「拍照」「保存」时老师的应答）。
+/// 不收单独的「保存」：讲知识时太常见（冰箱保存食物），只收「帮你保存」「保存好」这类动作说法。
+const COLLECT_WORDS: [&str; 15] = [
+    "收起来", "收进", "收好", "收藏", "存进", "存起来", "存好", "图鉴",
+    "拍照", "拍下", "拍好", "拍一张", "帮你保存", "保存好", "保存下来",
+];
 
 /// 快门事件（v5 作为独立事件原样送入）。真机上只说「这是什么」时模型只描述画面，
 /// 所以把讲解步骤直接写进事件，逼它讲知识点、以小问题收尾。
@@ -31,6 +46,12 @@ const RECENT_CAP: usize = 10;
 /// 低于这个清晰度提示孩子拿稳或离远一点（拉普拉斯方差，真机标定前的保守值）。
 const BLUR_THRESHOLD: f64 = 25.0;
 
+/// 「有人在说话」判定：unit 里任一 50ms 窗的电平高于这个值（dBFS）。
+/// 真机可用环境变量 PAXUEJI_VOICE_DB 调（日志里有每次切换时的电平）。
+const VOICE_DB_DEFAULT: f32 = -38.0;
+/// 听到说话后这么久内上行实时画面（盖住「问完 → 模型开口」这段）。
+const VOICE_HOLD: Duration = Duration::from_secs(6);
+
 #[derive(Default)]
 pub(super) struct Paxueji {
     pub recent: VecDeque<(Instant, PreviewFrame)>,
@@ -47,6 +68,56 @@ pub(super) struct Paxueji {
     /// 测试通道注入的 16k 单声道 PCM：有数据时代替麦克风上行。
     pub inject: VecDeque<u8>,
     pub reconnects: u32,
+    /// 屏上卡片出现的时刻（判断收藏时用不用它）。
+    pub card_at: Option<Instant>,
+    /// 等卡片的那条收藏（id, 收藏时刻）。
+    pub pending_card: Option<(String, Instant)>,
+    /// 最近一次听到小朋友说话（老师自己出声时不算）。
+    pub voice_at: Option<Instant>,
+    /// 当前是否在上行实时画面（只用于切换时记日志）。
+    pub live_uplink: bool,
+    /// 最近一次发起收藏（按键 / 工具 / 兜底）。
+    pub last_collect_at: Option<Instant>,
+}
+
+/// 一个 unit（16k 单声道 s16）里最响的 50ms 窗电平（dBFS）。
+pub(super) fn peak_window_db(pcm16: &[u8]) -> f32 {
+    const WIN: usize = 800 * 2; // 50ms
+    pcm16
+        .chunks(WIN)
+        .filter(|w| w.len() >= 2)
+        .map(|w| {
+            let (sum, n) = w.chunks_exact(2).fold((0f64, 0usize), |(s, n), b| {
+                let v = f64::from(i16::from_le_bytes([b[0], b[1]])) / 32768.0;
+                (s + v * v, n + 1)
+            });
+            (10.0 * (sum / n as f64).max(1e-12).log10()) as f32
+        })
+        .fold(-120.0f32, f32::max)
+}
+
+fn voice_db_threshold() -> f32 {
+    static T: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *T.get_or_init(|| {
+        std::env::var("PAXUEJI_VOICE_DB")
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(VOICE_DB_DEFAULT)
+    })
+}
+
+/// 收藏从哪来：按键（含触屏「收藏」）还是模型调用 save_to_collection。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum CollectFrom {
+    Button,
+    Tool,
+    /// 兜底：老师说了要收起来，但工具调用没来（模型没调 / 被服务端丢弃）。
+    Speech,
+}
+
+/// 老师这句话是不是在说收藏。
+pub(super) fn mentions_collect(text: &str) -> bool {
+    COLLECT_WORDS.iter().any(|w| text.contains(w))
 }
 
 impl App {
@@ -56,7 +127,8 @@ impl App {
             let gen = p.photo_gen + 1;
             let inject = std::mem::take(&mut p.inject);
             let reconnects = p.reconnects;
-            *p = Paxueji { photo_gen: gen, inject, reconnects, ..Paxueji::default() };
+            let pending_card = p.pending_card.take();
+            *p = Paxueji { photo_gen: gen, inject, reconnects, pending_card, ..Paxueji::default() };
             drop(p);
             self.state.set_frozen(None);
             self.stop_talking();
@@ -135,7 +207,7 @@ impl App {
 
     /// 测试控制通道（环境变量 PAXUEJI_TEST_CTL 指向一个 FIFO）：真机自动化测试用，
     /// 正式启动（桌面图标）不设这个变量就不存在。每行一条命令：
-    ///   shutter | shutter_rgb <640x480 RGB 原始文件> | say <文字> |
+    ///   collect | shutter | shutter_rgb <640x480 RGB 原始文件> | say <文字> |
     ///   say_pcm <16k 单声道 s16 原始音频，替代麦克风上行> | mute
     pub(super) fn spawn_test_control(self: &Arc<Self>) {
         use std::os::unix::fs::FileTypeExt;
@@ -162,6 +234,7 @@ impl App {
         let (cmd, arg) = line.split_once(' ').unwrap_or((line, ""));
         match cmd {
             "shutter" => self.ui_shutter(),
+            "collect" => self.ui_collect(),
             "shutter_rgb" => {
                 if self.state.is_frozen() {
                     self.ui_shutter();
@@ -234,14 +307,54 @@ impl App {
             .max_by(|a, b| a.1.total_cmp(&b.1))
     }
 
-    /// 定格中用定格帧代替实时帧上行（mic 线程每 unit 调一次）。
-    /// 每个 unit 上行的画面：定格时是照片，取景时是一张同尺寸的纯灰图。
+    /// mic 线程每 unit 调一次：记下小朋友是不是在说话（老师自己出声时的回声不算）。
+    pub(super) fn note_voice(&self, pcm16: &[u8]) {
+        let db = peak_window_db(pcm16);
+        if db < voice_db_threshold() {
+            return;
+        }
+        if self.audio.lock().unwrap().playing(0.5) {
+            return;
+        }
+        let mut p = self.paxueji.lock().unwrap();
+        if !p.live_uplink {
+            log::info!(target: "o5.main", "[拍学机] 听到说话（{db:.0}dB），开始给老师看实时画面");
+        }
+        p.voice_at = Some(Instant::now());
+    }
+
+    /// 每个 unit 上行的画面（mic 线程每 unit 调一次）：
+    /// - 定格时（测试通道）是照片；
+    /// - 小朋友说话后 6 秒内是最近一帧实时预览（对准直接问「这是什么」）；
+    /// - 其余时间是同尺寸灰图。
+    ///
+    /// 真机上一直给实时画面时，没人说话模型也会对着画面（尤其满屏文字）自己讲，
+    /// 甚至把「我不该说话」的思考念出来并复读；提示词压不住，所以在代码里不给它看。
     /// 服务端要求同一会话帧尺寸不变（协议层的 8×8 黑帧占位会让它直接断会话），
-    /// 而取景画面又不能给模型看（否则它会自己对着取景讲），所以用灰图占位。
+    /// 所以实时帧和灰图都是 640×480。
     pub(super) fn uplink_frame(&self) -> Option<String> {
         static BLANK: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-        if let Some(f) = self.paxueji.lock().unwrap().frozen_jpeg.clone() {
-            return Some(f);
+        let live = {
+            let mut p = self.paxueji.lock().unwrap();
+            if let Some(f) = p.frozen_jpeg.clone() {
+                return Some(f);
+            }
+            let want = p.voice_at.is_some_and(|t| t.elapsed() < VOICE_HOLD);
+            if want != p.live_uplink {
+                p.live_uplink = want;
+                if !want {
+                    log::info!(target: "o5.main", "[拍学机] 安静了，画面切回灰图");
+                }
+            }
+            p.recent
+                .back()
+                .filter(|(_, f)| want && f.width == 640 && f.height == 480)
+                .map(|(_, f)| f.clone())
+        };
+        // 编码放在锁外（640×480 一秒一次，约十几毫秒）
+        let quality = self.cfg.read().unwrap().video_jpeg_quality;
+        if let Some(b64) = live.and_then(|f| f.to_jpeg_b64(quality)) {
+            return Some(b64);
         }
         BLANK
             .get_or_init(|| {
@@ -297,6 +410,8 @@ impl App {
         let reply = match card {
             Some(c) => {
                 log::info!(target: "o5.main", "[拍学机] 卡片: {}", c.title);
+                self.fill_pending_card(&c);
+                self.paxueji.lock().unwrap().card_at = Some(Instant::now());
                 self.state.set_card(Some(c));
                 "卡片已显示在屏幕上，继续讲解即可。"
             }
@@ -305,6 +420,198 @@ impl App {
         if let Some(s) = self.session.lock().unwrap().as_ref() {
             s.send_tool_result(&call.id, reply);
         }
+    }
+
+    // ------------------------------------------------------------------
+    // 收藏进图鉴
+    // ------------------------------------------------------------------
+
+    /// 启动时在后台把板子上的收藏读进来（期间新收藏的不会丢）。
+    pub(super) fn spawn_album_load(&self) {
+        let weak = self.weak.clone();
+        let _ = std::thread::Builder::new().name("pax-album-load".into()).spawn(move || {
+            let t0 = Instant::now();
+            let dir = album::album_dir();
+            let mut loaded = album::load_all(&dir);
+            let Some(app) = weak.upgrade() else { return };
+            let fresh: Vec<_> = app
+                .state
+                .snapshot()
+                .album
+                .iter()
+                .filter(|e| !loaded.iter().any(|l| l.id == e.id))
+                .cloned()
+                .collect();
+            let n = loaded.len();
+            loaded.splice(0..0, fresh);
+            app.state.set_album(loaded);
+            log::info!(target: "o5.main", "[图鉴] 加载 {n} 条（{}，{}ms）", dir.display(), t0.elapsed().as_millis());
+        });
+    }
+
+    /// 底部「收藏」按钮 / 实体键。
+    pub(super) fn ui_collect(&self) {
+        self.spawn_collect(CollectFrom::Button, None, None);
+    }
+
+    /// 模型调用 save_to_collection（参数里可带 thing / facts，旧名 title / points 也认）。
+    pub(super) fn handle_collect_tool(&self, call: &ParsedToolCall) {
+        let mut args = o5_tools::parse_arguments(&call.arguments);
+        if let Some(obj) = args.as_object_mut() {
+            for (new, old) in [("thing", "title"), ("facts", "points")] {
+                if let Some(v) = obj.remove(new) {
+                    obj.insert(old.to_string(), v);
+                }
+            }
+        }
+        let hint = parse_card(&args);
+        self.spawn_collect(CollectFrom::Tool, hint, Some(call.id.clone()));
+    }
+
+    /// 编码、写盘放工作线程：工具调用来自会话读线程，不能占它。
+    fn spawn_collect(&self, from: CollectFrom, hint: Option<KnowledgeCard>, call_id: Option<String>) {
+        self.paxueji.lock().unwrap().last_collect_at = Some(Instant::now());
+        let weak = self.weak.clone();
+        let spawned = std::thread::Builder::new().name("pax-collect".into()).spawn(move || {
+            if let Some(app) = weak.upgrade() {
+                app.collect(from, hint, call_id);
+            }
+        });
+        if let Err(e) = spawned {
+            log::error!(target: "o5.main", "[图鉴] 收藏线程启动失败: {e}");
+        }
+    }
+
+    fn collect(&self, from: CollectFrom, hint: Option<KnowledgeCard>, call_id: Option<String>) {
+        let reply = |text: &str| {
+            if let Some(id) = &call_id {
+                self.backfill(id, text);
+            }
+        };
+        let Some((frame, score)) = self.sharpest_recent_peek() else {
+            self.state.set_tool_chip("摄像头还没准备好，等一下再收藏", 5.0);
+            reply("[工具失败] 摄像头还没有画面，请小朋友稍等一下再说一次");
+            return;
+        };
+        // 卡片：模型这次带来的 > 刚出现在屏上的 > 先空着等模型讲
+        let card = hint.clone().or_else(|| {
+            let fresh = self.paxueji.lock().unwrap().card_at.is_some_and(|t| t.elapsed() < CARD_FRESH);
+            fresh.then(|| self.state.card()).flatten()
+        });
+        let dir = album::album_dir();
+        let entry = match album::save(&dir, &frame, card.as_ref()) {
+            Ok(e) => e,
+            Err(err) => {
+                log::warn!(target: "o5.main", "[图鉴] 收藏失败: {err}");
+                self.state.set_tool_chip("没收进去，再试一次", 5.0);
+                reply("[工具失败] 没存上，请小朋友再试一次");
+                return;
+            }
+        };
+        let id = entry.id.clone();
+        self.state.push_album(entry);
+        if let Some(c) = &hint {
+            self.paxueji.lock().unwrap().card_at = Some(Instant::now());
+            self.state.set_card(Some(c.clone()));
+        }
+        let n = self.state.album_len();
+        log::info!(
+            target: "o5.main",
+            "[图鉴] 收藏 #{n} {id}（{from:?}，清晰度 {score:.1}，卡片 {}）",
+            card.as_ref().map(|c| c.title.as_str()).unwrap_or("待补")
+        );
+        if card.is_none() {
+            self.paxueji.lock().unwrap().pending_card = Some((id, Instant::now()));
+        }
+        let text = match (from, &card) {
+            (CollectFrom::Tool, Some(_)) => format!("已收进图鉴，这是小朋友收集的第 {n} 个。用一句短话告诉他收好了，不用再介绍一遍。"),
+            (CollectFrom::Tool, None) => format!("已收进图鉴（第 {n} 个），但还没有知识卡片：请马上调用 show_card 介绍它，再告诉小朋友收好了。"),
+            (CollectFrom::Button, Some(c)) => format!("【收藏】小朋友按键把「{}」收进了图鉴，这是他收集的第 {n} 个。用一句短话为他高兴，不要再介绍一遍。", c.title),
+            (CollectFrom::Button, None) => format!("【收藏】小朋友按键把镜头正中的东西收进了图鉴，这是他收集的第 {n} 个。先用一句话说出它是什么，同时调用 show_card，再告诉他“收进你的图鉴啦”。"),
+            // 老师已经口头答应过了：有卡片就不再让它开口，没卡片才请它补一张
+            (CollectFrom::Speech, Some(_)) => String::new(),
+            (CollectFrom::Speech, None) => format!("【收藏】镜头正中的东西已经收进图鉴了（第 {n} 个），但还没有知识卡片。用一句话说出它是什么，同时调用 show_card。"),
+        };
+        match from {
+            CollectFrom::Tool => reply(&text),
+            _ if text.is_empty() => {}
+            CollectFrom::Button | CollectFrom::Speech => {
+                if let Some(s) = self.session.lock().unwrap().as_ref() {
+                    s.send_standalone_event(&text);
+                }
+            }
+        }
+    }
+
+    /// 每段口播结束时调用：老师说了「帮你收起来」之类，但 3 秒内没有任何收藏发生，
+    /// 就直接收藏一次。模型调工具不可靠（真机上出现过被服务端当成 show_card 丢弃），
+    /// 而它嘴上答应了，孩子就会等着看到「已收进图鉴」。
+    pub(super) fn maybe_collect_from_speech(&self, text: &str) {
+        if !mentions_collect(text) {
+            return;
+        }
+        let said_at = Instant::now();
+        let recent = move |app: &App| {
+            app.paxueji
+                .lock()
+                .unwrap()
+                .last_collect_at
+                .is_some_and(|t| t + SPEECH_COLLECT_WINDOW > said_at)
+        };
+        if recent(self) {
+            return;
+        }
+        let weak = self.weak.clone();
+        let _ = std::thread::Builder::new().name("pax-speech-collect".into()).spawn(move || {
+            std::thread::sleep(SPEECH_COLLECT_WAIT);
+            let Some(app) = weak.upgrade() else { return };
+            if recent(&app) {
+                return;
+            }
+            log::info!(target: "o5.main", "[图鉴] 老师说要收藏但没调用工具，程序直接收藏");
+            app.spawn_collect(CollectFrom::Speech, None, None);
+        });
+    }
+
+    /// 等卡片的收藏：模型讲出卡片后补进图鉴（内存 + 板子上的 json）。
+    fn fill_pending_card(&self, card: &KnowledgeCard) {
+        let pending = {
+            let mut p = self.paxueji.lock().unwrap();
+            match p.pending_card.take() {
+                Some((id, at)) if at.elapsed() < PENDING_CARD_TTL => Some(id),
+                _ => None,
+            }
+        };
+        let Some(id) = pending else { return };
+        self.state.set_album_card(&id, card.clone());
+        let card = card.clone();
+        let _ = std::thread::Builder::new().name("pax-album-card".into()).spawn(move || {
+            match album::set_card(&album::album_dir(), &id, &card) {
+                Ok(()) => log::info!(target: "o5.main", "[图鉴] {id} 补上卡片: {}", card.title),
+                Err(e) => log::warn!(target: "o5.main", "[图鉴] {id} 补卡片失败: {e}"),
+            }
+        });
+    }
+
+    /// 收藏取帧：最近一段预览里最清楚的一帧（不清空，取景照常）。
+    fn sharpest_recent_peek(&self) -> Option<(PreviewFrame, f64)> {
+        let frames: Vec<PreviewFrame> = {
+            let p = self.paxueji.lock().unwrap();
+            let newest = p.recent.back()?.0;
+            p.recent
+                .iter()
+                .filter(|(t, _)| newest.duration_since(*t) <= PICK_WINDOW)
+                .map(|(_, f)| f.clone())
+                .collect()
+        };
+        frames
+            .into_iter()
+            .filter(|f| f.width == 640 && f.height == 480)
+            .map(|f| {
+                let s = sharpness(&f);
+                (f, s)
+            })
+            .max_by(|a, b| a.1.total_cmp(&b.1))
     }
 
     pub(super) fn on_search_start(&self) {
@@ -441,6 +748,33 @@ mod tests {
         let sharp = PreviewFrame { width: w, height: h, data: checker };
         assert_eq!(sharpness(&flat), 0.0);
         assert!(sharpness(&sharp) > BLUR_THRESHOLD * 100.0);
+    }
+
+    #[test]
+    fn collect_words_in_teacher_speech() {
+        assert!(mentions_collect("好嘞，这就帮你收起来。"));
+        assert!(mentions_collect("收进你的图鉴啦，这是你的第一个宝贝！"));
+        assert!(!mentions_collect("这是一顶报童帽，帽顶是圆圆的。"));
+        assert!(!mentions_collect("冰箱能把食物保存得更久。"));
+        assert!(mentions_collect("好的，帮你拍下来啦！"));
+        assert!(mentions_collect("咔嚓，拍好啦！"));
+        assert!(mentions_collect("好嘞，帮你保存好了。"));
+        assert!(mentions_collect("没问题，我帮你拍照。"));
+    }
+
+    #[test]
+    fn voice_peak_finds_short_loud_burst() {
+        let quiet = vec![0u8; 32000];
+        assert!(peak_window_db(&quiet) < -100.0);
+        // 1 秒里只有 100ms 在说话（约 -20dBFS）：整段平均会被稀释，窗峰值不会
+        let mut unit = vec![0u8; 32000];
+        for (i, b) in unit.chunks_exact_mut(2).enumerate().skip(4000).take(1600) {
+            let v: i16 = if i % 2 == 0 { 3300 } else { -3300 };
+            b.copy_from_slice(&v.to_le_bytes());
+        }
+        let db = peak_window_db(&unit);
+        assert!((-21.0..-19.0).contains(&db), "{db}");
+        assert!(db > VOICE_DB_DEFAULT);
     }
 
     #[test]

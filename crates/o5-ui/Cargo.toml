@@ -10,3 +10,4 @@ ab_glyph = { workspace = true }
 log = { workspace = true }
 crossbeam-channel = { workspace = true }
 libc = { workspace = true }
+jpeg-decoder = { workspace = true }

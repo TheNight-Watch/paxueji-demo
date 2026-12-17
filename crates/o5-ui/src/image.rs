@@ -82,6 +82,57 @@ impl Image {
         })
     }
 
+    /// 区域平均缩放（图鉴缩略图用；放大时退化为最近邻）。
+    pub fn scaled(&self, w: u32, h: u32) -> Image {
+        let mut out = Image::new(w, h);
+        if self.width == 0 || self.height == 0 || w == 0 || h == 0 {
+            return out;
+        }
+        let (sw, sh) = (self.width as usize, self.height as usize);
+        for y in 0..h as usize {
+            let y0 = y * sh / h as usize;
+            let y1 = ((y + 1) * sh / h as usize).max(y0 + 1).min(sh);
+            for x in 0..w as usize {
+                let x0 = x * sw / w as usize;
+                let x1 = ((x + 1) * sw / w as usize).max(x0 + 1).min(sw);
+                let mut acc = [0u32; 3];
+                for yy in y0..y1 {
+                    let row = yy * sw * 3;
+                    for xx in x0..x1 {
+                        let i = row + xx * 3;
+                        acc[0] += self.data[i] as u32;
+                        acc[1] += self.data[i + 1] as u32;
+                        acc[2] += self.data[i + 2] as u32;
+                    }
+                }
+                let n = ((y1 - y0) * (x1 - x0)) as u32;
+                let o = (y * w as usize + x) * 3;
+                out.data[o] = (acc[0] / n) as u8;
+                out.data[o + 1] = (acc[1] / n) as u8;
+                out.data[o + 2] = (acc[2] / n) as u8;
+            }
+        }
+        out
+    }
+
+    /// 解码 JPEG（图鉴照片）。`max` 给出时让解码器按 DCT 1/2、1/4、1/8 缩放，
+    /// 解出不小于 `max` 的最小尺寸（缩略图加载快很多）。只支持 RGB / 灰度。
+    pub fn decode_jpeg(bytes: &[u8], max: Option<(u16, u16)>) -> Option<Image> {
+        let mut dec = jpeg_decoder::Decoder::new(bytes);
+        if let Some((w, h)) = max {
+            dec.scale(w, h).ok()?;
+        }
+        let pixels = dec.decode().ok()?;
+        let info = dec.info()?;
+        let (w, h) = (info.width as u32, info.height as u32);
+        let data = match info.pixel_format {
+            jpeg_decoder::PixelFormat::RGB24 => pixels,
+            jpeg_decoder::PixelFormat::L8 => pixels.iter().flat_map(|&v| [v, v, v]).collect(),
+            _ => return None,
+        };
+        Image::from_rgb(w, h, data)
+    }
+
     #[inline]
     fn stride(&self) -> usize {
         self.width as usize * 3
@@ -235,6 +286,154 @@ impl Image {
                 }
             }
         }
+    }
+
+    /// 按覆盖度把 `c` 混到一个像素上（`a` = 前景权重 0..=255；越界忽略）。
+    #[inline]
+    pub fn blend_pixel(&mut self, x: i32, y: i32, c: Color, a: u32) {
+        if a == 0 {
+            return;
+        }
+        if let (Some(x), Some(y)) = (self.clip_x(x), self.clip_y(y)) {
+            let i = y * self.stride() + x * 3;
+            if a >= 255 {
+                self.data[i] = c.0;
+                self.data[i + 1] = c.1;
+                self.data[i + 2] = c.2;
+                return;
+            }
+            let b = 255 - a;
+            for (k, fc) in [c.0, c.1, c.2].into_iter().enumerate() {
+                self.data[i + k] = ((self.data[i + k] as u32 * b + fc as u32 * a + 127) / 255) as u8;
+            }
+        }
+    }
+
+    /// 一行 [x0, x1) 按同一权重混色（整数运算、一次裁剪）。
+    pub fn blend_row(&mut self, x0: i32, x1: i32, y: i32, c: Color, a: u32) {
+        let Some(yy) = self.clip_y(y) else { return };
+        let (x0, x1) = (x0.max(0), x1.min(self.width as i32));
+        if a == 0 || x0 >= x1 {
+            return;
+        }
+        let a = a.min(255);
+        let b = 255 - a;
+        let (fr, fg, fb) = (c.0 as u32 * a + 127, c.1 as u32 * a + 127, c.2 as u32 * a + 127);
+        let base = yy * self.stride();
+        let row = &mut self.data[base + x0 as usize * 3..base + x1 as usize * 3];
+        for px in row.chunks_exact_mut(3) {
+            px[0] = ((px[0] as u32 * b + fr) / 255) as u8;
+            px[1] = ((px[1] as u32 * b + fg) / 255) as u8;
+            px[2] = ((px[2] as u32 * b + fb) / 255) as u8;
+        }
+    }
+
+    /// 圆角矩形（拍学机 UI）：`opacity` 255 为实底，小于 255 半透明叠在画布上；
+    /// 四角按像素中心到圆心的距离算覆盖度，边缘 1px 抗锯齿。
+    /// 直边区域整行处理，开销与 `blend_strip` 同量级。
+    #[allow(clippy::too_many_arguments)]
+    pub fn fill_round_rect(&mut self, x: i32, y: i32, w: i32, h: i32, r: i32, c: Color, opacity: u8) {
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        let r = r.clamp(0, w.min(h) / 2);
+        let op = opacity as u32;
+        for yy in y.max(0)..(y + h).min(self.height as i32) {
+            let dy = if yy < y + r {
+                (y + r) as f32 - (yy as f32 + 0.5)
+            } else if yy >= y + h - r {
+                (yy as f32 + 0.5) - (y + h - r) as f32
+            } else {
+                -1.0
+            };
+            if dy < 0.0 {
+                // 直边行：整行同一覆盖度
+                if op >= 255 {
+                    self.fill_rect(x, yy, w, 1, c);
+                } else {
+                    self.blend_row(x, x + w, yy, c, op);
+                }
+                continue;
+            }
+            // 角行：中间直段整行处理，只有两端 r 像素逐点算覆盖度
+            let cov_mid = (r as f32 + 0.5 - dy).clamp(0.0, 1.0);
+            let a_mid = (cov_mid * op as f32) as u32;
+            if a_mid >= 255 {
+                self.fill_rect(x + r, yy, w - 2 * r, 1, c);
+            } else {
+                self.blend_row(x + r, x + w - r, yy, c, a_mid);
+            }
+            let ends = (x.max(0)..(x + r).min(self.width as i32))
+                .chain((x + w - r).max(0)..(x + w).min(self.width as i32));
+            for xx in ends {
+                let dx = if xx < x + r {
+                    (x + r) as f32 - (xx as f32 + 0.5)
+                } else if xx >= x + w - r {
+                    (xx as f32 + 0.5) - (x + w - r) as f32
+                } else {
+                    0.0
+                };
+                let d = (dx * dx + dy * dy).sqrt();
+                let cov = (r as f32 + 0.5 - d).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    self.blend_pixel(xx, yy, c, (cov * op as f32) as u32);
+                }
+            }
+        }
+    }
+
+    /// 圆角描边（外缘贴着 (x, y, w, h)，向内 `t` 像素宽）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn stroke_round_rect(&mut self, x: i32, y: i32, w: i32, h: i32, r: i32, t: i32, c: Color) {
+        if w <= 0 || h <= 0 || t <= 0 {
+            return;
+        }
+        let r = r.clamp(0, w.min(h) / 2) as f32;
+        let ri = (r - t as f32).max(0.0);
+        let (fx, fy, fw, fh) = (x as f32, y as f32, w as f32, h as f32);
+        // 到圆角矩形边界的有符号距离（内部为负）
+        let sd = |px: f32, py: f32, rr: f32, inset: f32| -> f32 {
+            let hx = fw / 2.0 - inset;
+            let hy = fh / 2.0 - inset;
+            let qx = (px - (fx + fw / 2.0)).abs() - (hx - rr);
+            let qy = (py - (fy + fh / 2.0)).abs() - (hy - rr);
+            let ox = qx.max(0.0);
+            let oy = qy.max(0.0);
+            (ox * ox + oy * oy).sqrt() + qx.max(qy).min(0.0) - rr
+        };
+        let ri_i = r as i32;
+        for yy in y.max(0)..(y + h).min(self.height as i32) {
+            // 中段行（上下圆角之间、上下边框之外）只有左右两条竖边，直接画
+            if yy >= y + ri_i.max(t) && yy < y + h - ri_i.max(t) {
+                self.fill_rect(x, yy, t, 1, c);
+                self.fill_rect(x + w - t, yy, t, 1, c);
+                continue;
+            }
+            for xx in x.max(0)..(x + w).min(self.width as i32) {
+                let (px, py) = (xx as f32 + 0.5, yy as f32 + 0.5);
+                // 内缘以内的像素直接跳过（大部分像素在这里返回）
+                let inner = sd(px, py, ri, t as f32);
+                if inner < -1.0 {
+                    continue;
+                }
+                let outer = (0.5 - sd(px, py, r, 0.0)).clamp(0.0, 1.0);
+                let hole = (0.5 - inner).clamp(0.0, 1.0);
+                let cov = (outer - hole).max(0.0);
+                if cov > 0.0 {
+                    self.blend_pixel(xx, yy, c, (cov * 255.0) as u32);
+                }
+            }
+        }
+    }
+
+    /// 实心圆（抗锯齿；`opacity` 同 `fill_round_rect`）。
+    pub fn fill_circle(&mut self, cx: i32, cy: i32, r: i32, c: Color, opacity: u8) {
+        self.fill_round_rect(cx - r, cy - r, 2 * r, 2 * r, r, c, opacity);
+    }
+
+    /// 圆环（外半径 r，宽 t）。
+    pub fn stroke_circle(&mut self, cx: i32, cy: i32, r: i32, t: i32, c: Color) {
+        self.stroke_round_rect(cx - r, cy - r, 2 * r, 2 * r, r, t, c);
     }
 
     /// 字形透明写（Python `ui.py` 掩膜 blend 配方：`region.blend(纯色, alpha=0,
